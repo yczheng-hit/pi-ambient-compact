@@ -803,4 +803,96 @@ describe("codex-settings style TUI settings menu & store", () => {
 		expect(backfilled.pool.map((s) => s.id)).toContain("fresh_1");
 		expect(backfilled.pool.map((s) => s.id)).toContain("old_1");
 	});
+
+
+	it("classifies per-call timeout as retryable error in completeText and keeps transient retries from starving regeneration", async () => {
+		const { completeText } = await import("../src/sol-pi/extensions/live-compact/model-call.ts");
+		const { createAiPlanner, isTransientFailure, parseJsonObject } = await import(
+			"../src/sol-pi/extensions/live-compact/ai-planner.ts"
+		);
+
+		// 1. parseJsonObject extracts fenced json block even when trailing commentary contains `{}`
+		const parsed = parseJsonObject('Here is the JSON:\n```json\n{"selections":[{"segment":"seg_1","summary":"ok"}]}\n```\nNote: {} empty braces.');
+		expect(parsed).toEqual({ selections: [{ segment: "seg_1", summary: "ok" }] });
+
+		// 2. Per-call timeout returns stopReason: "error" with retryable message (not "aborted")
+		const slowCtx = {
+			modelRegistry: {
+				complete: (_model: unknown, _context: unknown, opts: { signal: AbortSignal }) =>
+					new Promise((resolve) => {
+						opts.signal.addEventListener(
+							"abort",
+							() =>
+								resolve({
+									role: "assistant",
+									content: [],
+									stopReason: "aborted",
+									errorMessage: "Request was aborted.",
+									usage: { input: 0, output: 0 },
+								}),
+							{ once: true },
+						);
+					}),
+			},
+		} as unknown as ExtensionContext;
+		const timeoutResult = await completeText(
+			slowCtx,
+			{ provider: "p", id: "m", contextWindow: 100_000, maxTokens: 4096 } as never,
+			{ system: "s", prompt: "p", maxTokens: 128, signal: new AbortController().signal, timeoutMs: 15 },
+		);
+		expect(timeoutResult.ok).toBe(false);
+		expect(timeoutResult.stopReason).toBe("error");
+		expect(isTransientFailure(timeoutResult)).toBe(true);
+
+		// 3. Transient failure during generation does NOT starve regeneration under default maxCallsPerCycle=4
+		const cfg = parseLiveCompactConfig({ enabled: true, strategy: "dynamic-ai" });
+		let callIdx = 0;
+		const responses = [
+			// Call 1: transient timeout on generation
+			{ ok: false, stopReason: "error" as const, text: "", inputTokens: 10, outputTokens: 0, errorMessage: "Ambient Compact model call timed out" },
+			// Call 2: retry generation succeeds
+			{ ok: true, stopReason: "stop" as const, text: '{"selections":[{"segment":"seg_a","summary":"first draft"}]}', inputTokens: 10, outputTokens: 20 },
+			// Call 3: verification rejects first draft
+			{ ok: true, stopReason: "stop" as const, text: '{"verdicts":[{"segment":"seg_a","ok":false,"problems":["missing error"]}]}', inputTokens: 10, outputTokens: 20 },
+			// Call 4: regeneration succeeds (would have been starved if transient retry counted toward maxCallsPerCycle!)
+			{ ok: true, stopReason: "stop" as const, text: '{"selections":[{"segment":"seg_a","summary":"fixed draft with error"}]}', inputTokens: 10, outputTokens: 20 },
+			// Call 5: second verification approves
+			{ ok: true, stopReason: "stop" as const, text: '{"verdicts":[{"segment":"seg_a","ok":true,"problems":[]}]}', inputTokens: 10, outputTokens: 20 },
+		];
+		const planner = createAiPlanner({
+			config: cfg,
+			sleep: async () => undefined,
+			complete: async () => responses[callIdx++]!,
+		});
+		const candidate: Segment = {
+			id: "seg_a",
+			kind: "rounds",
+			messages: [
+				{
+					entryId: "e1",
+					index: 0,
+					message: { role: "user", content: "check status", timestamp: 1 } as never,
+					edited: false,
+				},
+			],
+			tokens: 2000,
+			episodeStart: 0,
+		};
+		const plan = await planner(
+			{
+				candidates: [candidate],
+				reclaimTokens: 1000,
+				userTurns: ["check status"],
+				signal: new AbortController().signal,
+				tokenRatio: 1,
+				urgent: true,
+			},
+			{
+				model: { provider: "p", id: "m", contextWindow: 100_000, maxTokens: 4096 },
+				modelRegistry: { find: () => ({ provider: "p", id: "m", contextWindow: 100_000, maxTokens: 4096 }) },
+			} as unknown as ExtensionContext,
+		);
+		expect(plan.selections).toEqual([{ segmentId: "seg_a", summary: "fixed draft with error" }]);
+		expect(callIdx).toBe(5);
+	});
 });

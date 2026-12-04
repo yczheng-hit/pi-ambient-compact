@@ -147,16 +147,23 @@ function verifyPrompt(
 
 /** The first JSON object in a model answer, fences allowed. */
 export function parseJsonObject(text: string): Record<string, unknown> | undefined {
+	const tryParse = (candidate: string): Record<string, unknown> | undefined => {
+		try {
+			const value = JSON.parse(candidate) as unknown;
+			return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/giu)) {
+		const parsed = tryParse((match[1] ?? "").trim());
+		if (parsed) return parsed;
+	}
 	const unfenced = text.replace(/```(?:json)?/giu, "");
 	const start = unfenced.indexOf("{");
 	const end = unfenced.lastIndexOf("}");
 	if (start < 0 || end <= start) return undefined;
-	try {
-		const value = JSON.parse(unfenced.slice(start, end + 1)) as unknown;
-		return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-	} catch {
-		return undefined;
-	}
+	return tryParse(unfenced.slice(start, end + 1));
 }
 
 /** Selections from a generation answer, checked against the candidates and caps. */
@@ -254,6 +261,7 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 		const ratio = Math.max(1, request.tokenRatio ?? 1);
 		const routes = request.routes ?? { summary: config.summary, verification: config.verification };
 		let calls = 0;
+		let logicalCalls = 0;
 		let inputTokens = 0;
 		let outputTokens = 0;
 		const call = async (
@@ -263,6 +271,7 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 			prompt: string,
 			initialMaxTokens: number,
 		): Promise<CompletionResult> => {
+			logicalCalls += 1;
 			let currentMaxTokens = initialMaxTokens;
 			let lengthRetried = false;
 			for (let retry = 0; ; retry += 1) {
@@ -276,12 +285,12 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 				});
 				inputTokens += result.inputTokens;
 				outputTokens += result.outputTokens;
-				if (result.stopReason === "length" && !lengthRetried && calls < maxCalls) {
+				if (result.stopReason === "length" && !lengthRetried) {
 					const boosted = outputBudget(routeCall, model, Math.max(currentMaxTokens * 2, 32_768));
 					if (boosted > currentMaxTokens) {
 						lengthRetried = true;
 						currentMaxTokens = boosted;
-						notes.push(`output hit length limit (${ initialMaxTokens } tokens), retrying with ${boosted} tokens`);
+						notes.push(`output hit length limit (${initialMaxTokens} tokens), retrying with ${boosted} tokens`);
 						request.onProgress?.(`output hit length limit, retrying with ${boosted.toLocaleString("en-US")} max tokens…`);
 						continue;
 					}
@@ -308,7 +317,7 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 		let pending = candidates;
 		let feedback: Map<string, readonly string[]> | undefined;
 		const accepted: PlanSelection[] = [];
-		for (let attempt = 0; attempt <= maxRegenerations && pending.length > 0 && calls + 2 <= maxCalls; attempt += 1) {
+		for (let attempt = 0; attempt <= maxRegenerations && pending.length > 0 && logicalCalls + 2 <= maxCalls; attempt += 1) {
 			const pendingTokens = Math.ceil(pending.reduce((sum, seg) => sum + seg.tokens, 0) * ratio);
 			request.onProgress?.(
 				attempt === 0

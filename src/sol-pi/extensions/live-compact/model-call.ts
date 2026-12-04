@@ -49,14 +49,22 @@ export interface CompletionResult {
 	readonly errorMessage?: string;
 }
 
-function operationSignal(parent: AbortSignal, timeoutMs: number): { readonly signal: AbortSignal; readonly cleanup: () => void } {
+function operationSignal(
+	parent: AbortSignal,
+	timeoutMs: number,
+): { readonly signal: AbortSignal; readonly didTimeout: () => boolean; readonly cleanup: () => void } {
 	const controller = new AbortController();
+	let timedOut = false;
 	const relay = () => controller.abort(parent.reason);
 	if (parent.aborted) relay();
 	else parent.addEventListener("abort", relay, { once: true });
-	const timer = setTimeout(() => controller.abort(new DOMException("Ambient Compact model call timed out", "AbortError")), timeoutMs);
+	const timer = setTimeout(() => {
+		timedOut = true;
+		controller.abort(new DOMException("Ambient Compact model call timed out", "AbortError"));
+	}, timeoutMs);
 	return {
 		signal: controller.signal,
+		didTimeout: () => timedOut && !parent.aborted,
 		cleanup: () => {
 			clearTimeout(timer);
 			parent.removeEventListener("abort", relay);
@@ -103,6 +111,16 @@ export async function completeText(
 			});
 		}
 		const text = response.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+		if (response.stopReason === "aborted" && operation.didTimeout()) {
+			return {
+				text,
+				ok: false,
+				stopReason: "error",
+				inputTokens: response.usage?.input ?? 0,
+				outputTokens: response.usage?.output ?? 0,
+				errorMessage: "Ambient Compact model call timed out",
+			};
+		}
 		return {
 			text,
 			ok: response.stopReason === "stop",
@@ -111,6 +129,18 @@ export async function completeText(
 			outputTokens: response.usage?.output ?? 0,
 			...(response.errorMessage ? { errorMessage: response.errorMessage } : {}),
 		};
+	} catch (error) {
+		if (operation.didTimeout()) {
+			return {
+				text: "",
+				ok: false,
+				stopReason: "error",
+				inputTokens: 0,
+				outputTokens: 0,
+				errorMessage: "Ambient Compact model call timed out",
+			};
+		}
+		throw error;
 	} finally {
 		operation.cleanup();
 	}

@@ -775,16 +775,22 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					activeBgPromise = undefined;
 					running = false;
 				} else {
-					return "a maintenance cycle is already running";
+					const reason = "a maintenance cycle is already running";
+					if (trigger === "command") await record(ctx, { event: "command_skipped", reason });
+					return reason;
 				}
 			}
 			const currentLevels = levelsFor(ctx);
-			if (!currentLevels) return "the model window is unknown";
+			if (!currentLevels) {
+				const reason = "the model window is unknown";
+				if (trigger === "command") await record(ctx, { event: "command_skipped", reason });
+				return reason;
+			}
 			levels = currentLevels;
-			const projection = effectiveProjection(ctx);
-			const projected = lastAfter ?? measureProjection(projection.messages, true).projected;
 			running = true;
 			try {
+				const projection = effectiveProjection(ctx);
+				const projected = lastAfter ?? measureProjection(projection.messages, true).projected;
 				const result = await runCycle(
 					ctx,
 					trigger,
@@ -797,6 +803,9 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					runOptions?.onProgress,
 				);
 				if (!isResult(result)) {
+					if (trigger === "command") {
+						await record(ctx, { event: "command_skipped", reason: result.reason, projected: result.projected, segments: result.segments });
+					}
 					report(result);
 					return result;
 				}
@@ -808,6 +817,11 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				pi.appendEntry(DYNAMIC_STATE_ENTRY, result.state);
 				report(result.report);
 				return result;
+			} catch (error) {
+				if (trigger === "command") {
+					await record(ctx, { event: "command_failed", reason: error instanceof Error ? error.message : String(error) });
+				}
+				throw error;
 			} finally {
 				running = false;
 				showBarStatus(ctx);
