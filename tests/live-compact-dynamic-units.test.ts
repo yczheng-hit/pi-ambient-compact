@@ -894,5 +894,6 @@ describe("codex-settings style TUI settings menu & store", () => {
 		);
 		expect(plan.selections).toEqual([{ segmentId: "seg_a", summary: "fixed draft with error" }]);
 		expect(callIdx).toBe(5);
+		expect(plan.notes.some((note) => note.includes("failed verification"))).toBe(false);
 	});
 });

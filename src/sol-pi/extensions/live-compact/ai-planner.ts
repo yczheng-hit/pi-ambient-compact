@@ -385,8 +385,10 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 				if (verdict?.ok) accepted.push(selection);
 				else feedback.set(selection.segmentId, verdict?.problems ?? ["no verdict"]);
 			}
-			if (feedback.size > 0) notes.push(`${feedback.size} summary(ies) failed verification`);
 			pending = pending.filter((segment) => feedback!.has(segment.id));
+		}
+		if (feedback && feedback.size > 0) {
+			notes.push(`${feedback.size} summary(ies) failed verification`);
 		}
 		return done(accepted);
 	};
