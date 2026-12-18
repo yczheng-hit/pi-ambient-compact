@@ -91,13 +91,14 @@ async function session(options: {
 	readonly configPath?: string;
 	readonly withUi?: boolean;
 	readonly backgroundCycles?: boolean;
+	readonly contextWindow?: number;
 }): Promise<Run> {
 	runs += 1;
 	const name = `dyn-${runs}`;
 	const cwd = options.cwd ?? (await mkdtemp(join(tmpdir(), "sol-pi-dynamic-")));
 	const agentDir = join(cwd, `agent-${runs}`);
 	await mkdir(agentDir, { recursive: true });
-	const faux = fauxProvider({ provider: `${name}-work`, api: `${name}-api`, models: [{ id: `${name}-model`, contextWindow: WINDOW, maxTokens: 1_024 }] });
+	const faux = fauxProvider({ provider: `${name}-work`, api: `${name}-api`, models: [{ id: `${name}-model`, contextWindow: options.contextWindow ?? WINDOW, maxTokens: 1_024 }] });
 	const summary = fauxProvider({ provider: `${name}-summary`, api: `${name}-summary-api`, models: [{ id: `${name}-summary-model`, contextWindow: 200_000, maxTokens: 8_000 }] });
 	if (options.summaryResponses) summary.setResponses(options.summaryResponses);
 	const requests: Message[][] = [];
@@ -722,6 +723,79 @@ describe("dynamic-ai commands and recovery at the limit", () => {
 			const secondRetryReq = textOf(run.requests.at(-1)!);
 			expect(secondRetryReq).not.toContain("[System note: in this turn the assistant erroneously imitated");
 			expect(secondRetryReq).not.toContain("Inspected `nvshared` usage across GPCARB 4.0");
+		} finally {
+			await run.dispose();
+		}
+	});
+
+	it("chains multiple planning waves within one cycle to reach a low target past MAX_POOL_SEGMENTS and commits them in a single merged batch", async () => {
+		const basePlanner = deterministicPlanner();
+		const waveSizes: number[] = [];
+		const trackingPlanner: Planner = async (req, ctx) => {
+			waveSizes.push(req.candidates.length);
+			return basePlanner(req, ctx);
+		};
+		// 14 completed episodes (~24k tokens total in a 40k window, target 20% = 8k, trigger 55% = 22k).
+		// Wave 1 is capped at MAX_POOL_SEGMENTS (10); Wave 2 automatically processes the remaining segments
+		// and both waves merge into ONE committed batch!
+		const run = await session({
+			contextWindow: 60_000,
+			planner: trackingPlanner,
+			live: {
+				thresholds: { targetRatio: 0.1, startRatio: 0.85, ceilingRatio: 0.9 },
+				protection: { keepRecentToolRounds: 1 },
+				maintenance: { cooldownRequests: 0, minSavingsRatio: 0.05 },
+			},
+		});
+		try {
+			// Build 16 completed episodes (~2k tokens each -> ~34k total, staying under 85% = 51k trigger while building).
+			for (let i = 1; i <= 16; i += 1) {
+				await run.prompt(`ep ${i}`, [dump(`e${i}`, 8), fauxAssistantMessage(`ep ${i} done`)]);
+			}
+			// Manual `/ambient-compact now` requests reclaiming down to 15% (3,000 tokens): >10 segments needed!
+			await run.prompt("/ambient-compact now", []);
+			expect(waveSizes.length).toBeGreaterThanOrEqual(2);
+			expect(waveSizes[0]).toBe(10);
+			const committed = run.reports.filter((r) => r.outcome === "committed").at(-1);
+			expect(committed).toBeDefined();
+			expect(committed!.selected).toBeGreaterThan(10);
+			// All waves merged into a SINGLE pending batch (only 1 cache rebuild on next request).
+			expect(findIncompleteBatches(run.sessionManager.getBranch())).toHaveLength(1);
+			await run.prompt("follow-up", [fauxAssistantMessage("ok")]);
+			expect(findIncompleteBatches(run.sessionManager.getBranch())).toEqual([]);
+			expect(validateToolPairing(run.requests.at(-1)! as AgentMessage[])).toEqual([]);
+		} finally {
+			await run.dispose();
+		}
+	});
+
+	it("preserves and commits verified Wave 1 results even if Wave 2 throws an error", async () => {
+		const basePlanner = deterministicPlanner();
+		let calls = 0;
+		const failOnWave2Planner: Planner = async (req, ctx) => {
+			calls += 1;
+			if (calls === 2) throw new Error("wave 2 rate limit 429");
+			return basePlanner(req, ctx);
+		};
+		const run = await session({
+			contextWindow: 60_000,
+			planner: failOnWave2Planner,
+			live: {
+				thresholds: { targetRatio: 0.1, startRatio: 0.85, ceilingRatio: 0.9 },
+				protection: { keepRecentToolRounds: 1 },
+				maintenance: { cooldownRequests: 0, minSavingsRatio: 0.05 },
+			},
+		});
+		try {
+			for (let i = 1; i <= 16; i += 1) {
+				await run.prompt(`ep ${i}`, [dump(`f${i}`, 8), fauxAssistantMessage(`ep ${i} done`)]);
+			}
+			await run.prompt("/ambient-compact now", []);
+			expect(calls).toBe(2);
+			const committed = run.reports.filter((r) => r.outcome === "committed").at(-1);
+			expect(committed).toBeDefined();
+			expect(committed!.selected).toBe(10);
+			expect(committed!.reason).toContain("wave 2 stopped: wave 2 rate limit 429");
 		} finally {
 			await run.dispose();
 		}

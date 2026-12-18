@@ -71,6 +71,8 @@ export interface SegmentIndex {
 
 export interface SegmentOptions {
 	readonly keepRecentToolRounds: number;
+	/** Model context window, used to scale segment size caps cleanly on large (e.g. 1M) windows. */
+	readonly contextWindow?: number;
 	/** Most rounds in one `rounds` segment. */
 	readonly maxRoundsPerSegment?: number;
 	/** Largest estimated size of one `rounds` segment. */
@@ -105,7 +107,10 @@ function toolCalls(message: AgentMessage): Array<{ id: string }> {
 	return message.content.flatMap((block) => (block.type === "toolCall" ? [block] : []));
 }
 
-function unsafeReason(round: { assistant: IndexedMessage; results: readonly IndexedMessage[]; toolCallIds: readonly string[] }): string | undefined {
+function unsafeReason(
+	round: { assistant: IndexedMessage; results: readonly IndexedMessage[]; toolCallIds: readonly string[] },
+	allowErrorResult: boolean,
+): string | undefined {
 	const assistant = round.assistant.message;
 	const stopReason = (assistant as { stopReason?: string }).stopReason;
 	if (stopReason === "error" || stopReason === "aborted") return "failed_assistant";
@@ -121,7 +126,7 @@ function unsafeReason(round: { assistant: IndexedMessage; results: readonly Inde
 	}
 	for (const result of round.results) {
 		const message = result.message as { isError?: boolean; content?: unknown };
-		if (message.isError) return "error_result";
+		if (!allowErrorResult && message.isError) return "error_result";
 		if (!Array.isArray(message.content) || message.content.some((block: { type?: string }) => block?.type !== "text")) {
 			return "non_text_result";
 		}
@@ -136,8 +141,14 @@ function segmentId(messages: readonly IndexedMessage[]): string {
 
 /** Build the segment index of a projected context (`turn_end` / `agent_before_settle` event.context.contextEntries). */
 export function indexSegments(entries: readonly ProjectedSessionEntry[], options: SegmentOptions): SegmentIndex {
-	const maxRounds = options.maxRoundsPerSegment ?? DEFAULT_MAX_ROUNDS;
-	const maxTokens = options.maxSegmentTokens ?? DEFAULT_MAX_SEGMENT_TOKENS;
+	const window = options.contextWindow ?? 0;
+	const defaultMaxRounds = window >= 500_000 ? 16 : DEFAULT_MAX_ROUNDS;
+	const defaultMaxTokens =
+		window > 0
+			? Math.max(DEFAULT_MAX_SEGMENT_TOKENS, Math.min(80_000, Math.floor(window * 0.08)))
+			: DEFAULT_MAX_SEGMENT_TOKENS;
+	const maxRounds = options.maxRoundsPerSegment ?? defaultMaxRounds;
+	const maxTokens = options.maxSegmentTokens ?? defaultMaxTokens;
 	const minTokens = options.minSegmentTokens ?? DEFAULT_MIN_SEGMENT_TOKENS;
 	const kept: Record<string, number> = {};
 	const keep = (reason: string) => {
@@ -162,7 +173,11 @@ export function indexSegments(entries: readonly ProjectedSessionEntry[], options
 
 	// Rounds of each episode body. Anything that does not fit the round shape stays verbatim.
 	type EpisodeRounds = { episode: Episode; rounds: Round[]; final?: IndexedMessage; malformed: boolean };
-	const grouped: EpisodeRounds[] = episodes.map((episode) => {
+	const grouped: EpisodeRounds[] = episodes.map((episode, episodeIndex) => {
+		// Completed earlier episodes may summarize pure-text error tool results (VERIFY_SYSTEM enforces
+		// preserving every failure/error/unresolved outcome and the full log stays archived in context_recall);
+		// the active latest episode always keeps error results verbatim.
+		const allowCompletedErrors = episodeIndex < episodes.length - 1;
 		const rounds: Round[] = [];
 		let final: IndexedMessage | undefined;
 		let malformed = false;
@@ -185,7 +200,7 @@ export function indexSegments(entries: readonly ProjectedSessionEntry[], options
 			while (at < episode.body.length && episode.body[at]!.message.role === "toolResult") results.push(episode.body[at++]!);
 			const toolCallIds = calls.map((call) => call.id);
 			const round = { assistant: item, results, toolCallIds };
-			rounds.push({ ...round, unsafe: unsafeReason(round) });
+			rounds.push({ ...round, unsafe: unsafeReason(round, allowCompletedErrors) });
 		}
 		return { episode, rounds, final, malformed };
 	});
@@ -196,6 +211,7 @@ export function indexSegments(entries: readonly ProjectedSessionEntry[], options
 	for (let e = grouped.length - 1; e >= 0 && protectedLeft > 0; e -= 1) {
 		const rounds = grouped[e]!.rounds;
 		for (let r = rounds.length - 1; r >= 0 && protectedLeft > 0; r -= 1) {
+			if (rounds[r]!.unsafe === "edited") continue;
 			isProtected.add(rounds[r]!);
 			protectedLeft -= 1;
 		}

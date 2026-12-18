@@ -86,6 +86,8 @@ export const MAX_POOL_TOKENS = 150_000;
 export const MAX_DYNAMIC_POOL_TOKENS = 350_000;
 /** Maximum number of segments handed to one planning call to prevent hex-ID confusion and output truncation. */
 export const MAX_POOL_SEGMENTS = 10;
+/** Maximum planning waves chained within one maintenance cycle before committing a single merged batch. */
+export const MAX_WAVES_PER_CYCLE = 4;
 /** Above the urgent level, a failed cycle is retried after this long without waiting for growth. */
 export const URGENT_RETRY_MS = 120_000;
 
@@ -556,7 +558,10 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			const activeConfig = effectiveConfig(ctx);
 			const routes = routeFingerprint(ctx);
 			const { cooldownRequests, retryGrowthRatio, minSavingsRatio, timeoutMs } = activeConfig.maintenance;
-			const index = indexSegments(entries, { keepRecentToolRounds: activeConfig.protection.keepRecentToolRounds });
+			const index = indexSegments(entries, {
+				keepRecentToolRounds: activeConfig.protection.keepRecentToolRounds,
+				contextWindow: window,
+			});
 			const skipMap = mergedSkippedCounts(branch);
 			const hasFreshSegments = index.segments.some((segment) => (skipMap.get(segment.id) ?? 0) === 0);
 			if (!force) {
@@ -616,64 +621,148 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			let batch: SessionBoundaryDraft[] = [];
 			const committedSegmentIds = new Set<string>();
 			const verifiedSegmentIds = new Set<string>();
-			const batchId = `lc_${requests}_${hash(`${now()}:${pool.map((segment) => segment.id).join(",")}`).slice(0, 8)}`;
 			const effective = routesFor(ctx);
+			const allEdits: PlannedEdit[] = [];
+			const allArchived: ArchivedSegment[] = [];
+			const handledIds = new Set<string>();
+			const triedPool: Segment[] = [];
+			const waveNotes: string[] = [];
+			let totalCalls = 0;
+			let totalInputTokens = 0;
+			let totalOutputTokens = 0;
+			let totalPoolTokens = 0;
+			let waveFailure: string | undefined;
+			let wavesRun = 0;
+			const origMessages = index.messages.map((item) => item.message);
+			const origTokens = estimateMessagesTokens(origMessages);
+			const preexistingIssues = validateToolPairing(origMessages).length;
+			const cycleAbort = cycleSignal(signalOverride ?? ctx.signal, timeoutMs);
+			const waveGapFloor = Math.max(2_000, Math.ceil(window * 0.05));
 			try {
-				const plan = await planner(
-					{
-						candidates: pool,
-						reclaimTokens: goal,
-						userTurns: userTurns(messages),
-						signal: cycleSignal(signalOverride ?? ctx.signal, timeoutMs),
-						tokenRatio: ratio,
-						urgent: urgent || force,
-						usageRatio: window > 0 ? projected / window : undefined,
-						routes: { summary: effective.summary.call, verification: effective.verification.call },
-						onProgress: (stage) => {
-							status(ctx, `Ambient Compact: ${stage}`);
-							onProgress?.(stage);
-						},
-					},
-					ctx,
-				);
-				usage = plan.usage;
-				note = [plan.failure, ...plan.notes].filter(Boolean).join("; ") || undefined;
-				const bySegment = new Map(pool.map((segment) => [segment.id, segment]));
-				const chosen = plan.selections.filter((selection) => bySegment.has(selection.segmentId) && selection.summary.trim().length > 0);
-				if (plan.failure && chosen.length === 0) {
-					outcome = "failed";
-				} else if (chosen.length === 0) {
-					outcome = "no_selection";
-				} else {
-					// Archive, edit, and check the result before anything is committed.
-					const root = runtimeRoot(ctx);
-					const edits: PlannedEdit[] = [];
-					const archived: ArchivedSegment[] = [];
+				const root = runtimeRoot(ctx);
+				let wavePool = pool;
+				let wavePoolTokens = poolTokens;
+				for (let wave = 0; wave < MAX_WAVES_PER_CYCLE && wavePool.length > 0; wave += 1) {
+					if (wave > 0 && cycleAbort.aborted) break;
+					wavesRun = wave + 1;
+					triedPool.push(...wavePool);
+					totalPoolTokens += wavePoolTokens;
+					for (const seg of wavePool) handledIds.add(seg.id);
+					const waveLabel = wave > 0 ? `wave ${wave + 1}: ` : "";
+					const remainingGoal = Math.max(1, goal - (projected - after));
+					let plan;
+					try {
+						plan = await planner(
+							{
+								candidates: wavePool,
+								reclaimTokens: remainingGoal,
+								userTurns: userTurns(messages),
+								signal: cycleAbort,
+								tokenRatio: ratio,
+								urgent: urgent || force,
+								usageRatio: window > 0 ? after / window : undefined,
+								routes: { summary: effective.summary.call, verification: effective.verification.call },
+								onProgress: (stage) => {
+									status(ctx, `Ambient Compact: ${waveLabel}${stage}`);
+									onProgress?.(`${waveLabel}${stage}`);
+								},
+							},
+							ctx,
+						);
+					} catch (waveError) {
+						if (allArchived.length > 0) {
+							// Keep already-verified earlier waves rather than discarding completed work.
+							waveNotes.push(
+								`wave ${wave + 1} stopped: ${waveError instanceof Error ? waveError.message : String(waveError)}`,
+							);
+							break;
+						}
+						throw waveError;
+					}
+					totalCalls += plan.usage.calls;
+					totalInputTokens += plan.usage.inputTokens;
+					totalOutputTokens += plan.usage.outputTokens;
+					if (plan.failure) waveFailure = plan.failure;
+					waveNotes.push(...plan.notes);
+
+					const bySegment = new Map(wavePool.map((segment) => [segment.id, segment]));
+					const chosen = plan.selections.filter(
+						(selection) => bySegment.has(selection.segmentId) && selection.summary.trim().length > 0,
+					);
+					if (chosen.length === 0) break;
+
+					let waveAdded = 0;
 					for (const selection of chosen) {
 						const segment = bySegment.get(selection.segmentId)!;
 						const archiveId = await archiveText(root, renderSegment(segment));
 						const segmentEditList = segmentEdits(segment, summaryCarrierText(segment, selection.summary, archiveId));
 						if (segmentEditList.length === 0) continue;
-						edits.push(...segmentEditList);
-						archived.push({ archiveId, segmentId: segment.id, entryIds: segment.messages.map((item) => item.entryId) });
+						allEdits.push(...segmentEditList);
+						allArchived.push({
+							archiveId,
+							segmentId: segment.id,
+							entryIds: segment.messages.map((item) => item.entryId),
+						});
+						verifiedSegmentIds.add(segment.id);
+						waveAdded += 1;
 					}
-					const byTarget = new Map(edits.map((edit) => [edit.targetId, edit]));
+					if (waveAdded === 0) break;
+
+					const byTargetSoFar = new Map(allEdits.map((edit) => [edit.targetId, edit]));
+					const editedSoFar: AgentMessage[] = [];
+					for (const item of index.messages) {
+						const edit = byTargetSoFar.get(item.entryId);
+						if (!edit) editedSoFar.push(item.message);
+						else if (edit.replacement !== null) {
+							editedSoFar.push({ ...item.message, content: edit.replacement.content } as AgentMessage);
+						}
+					}
+					const savedSoFar = origTokens - estimateMessagesTokens(editedSoFar);
+					after = projected - Math.floor(savedSoFar * ratio);
+
+					const leftToReclaim = goal - (projected - after);
+					if (leftToReclaim <= waveGapFloor || cycleAbort.aborted) break;
+					const remainingSegments = index.segments.filter((segment) => !handledIds.has(segment.id));
+					if (remainingSegments.length === 0) break;
+					const nextWave = selectCandidatePool(remainingSegments, {
+						goal: leftToReclaim,
+						ratio,
+						minTokens: 1,
+						skippedCounts: skipMap,
+						lastEditedIndex: index.lastEditedIndex,
+						preferTail: !force,
+						force,
+					});
+					wavePool = nextWave.pool;
+					wavePoolTokens = nextWave.poolTokens;
+				}
+
+				usage = { calls: totalCalls, inputTokens: totalInputTokens, outputTokens: totalOutputTokens };
+				note = [waveFailure, ...waveNotes].filter(Boolean).join("; ") || undefined;
+
+				if (waveFailure && allArchived.length === 0) {
+					outcome = "failed";
+				} else if (allArchived.length === 0) {
+					outcome = "no_selection";
+				} else {
+					const byTarget = new Map(allEdits.map((edit) => [edit.targetId, edit]));
 					const editedMessages: AgentMessage[] = [];
 					for (const item of index.messages) {
 						const edit = byTarget.get(item.entryId);
 						if (!edit) editedMessages.push(item.message);
-						else if (edit.replacement !== null) editedMessages.push({ ...item.message, content: edit.replacement.content } as AgentMessage);
+						else if (edit.replacement !== null) {
+							editedMessages.push({ ...item.message, content: edit.replacement.content } as AgentMessage);
+						}
 					}
 					const issues = validateToolPairing(editedMessages);
-					const preexisting = validateToolPairing(index.messages.map((item) => item.message)).length;
-					if (issues.length > preexisting) {
+					if (issues.length > preexistingIssues) {
 						outcome = "invalid";
 						note = `edits would break tool pairing: ${issues.map((issue) => issue.kind).join(", ")}`;
+						after = projected;
 					} else {
-						const saved = estimateMessagesTokens(index.messages.map((item) => item.message)) - estimateMessagesTokens(editedMessages);
+						const saved = origTokens - estimateMessagesTokens(editedMessages);
 						after = projected - Math.floor(saved * ratio);
-						selected = archived.length;
-						for (const item of archived) verifiedSegmentIds.add(item.segmentId);
+						selected = allArchived.length;
 						// Once the planner has run and >= 1 segments passed verification, commit them whenever they
 						// yield a meaningful net reduction (>= 1.5% window capped at 15k tokens, or effectiveMinSavings
 						// when smaller) instead of discarding verified work that fell slightly short of the 10% pre-flight target.
@@ -687,8 +776,11 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 						} else {
 							outcome = "committed";
 							const entryById = new Map(branch.map((entry) => [entry.id, entry]));
-							batch = batchDrafts(batchId, orderPrefixSafe(edits, (id) => entryById.get(id)), { segments: archived });
-							for (const item of archived) committedSegmentIds.add(item.segmentId);
+							const batchId = `lc_${requests}_${hash(`${now()}:${allArchived.map((a) => a.segmentId).join(",")}`).slice(0, 8)}`;
+							batch = batchDrafts(batchId, orderPrefixSafe(allEdits, (id) => entryById.get(id)), {
+								segments: allArchived,
+							});
+							for (const item of allArchived) committedSegmentIds.add(item.segmentId);
 						}
 					}
 				}
@@ -700,9 +792,13 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				showBarStatus(ctx);
 			}
 
+			const batchId =
+				batch[0]?.type === "custom" && typeof (batch[0].data as { batchId?: unknown })?.batchId === "string"
+					? ((batch[0].data as { batchId: string }).batchId)
+					: undefined;
 			const uncommittedSegmentIds =
 				outcome !== "aborted" && outcome !== "failed"
-					? pool
+					? triedPool
 							.filter((segment) => !committedSegmentIds.has(segment.id) && !verifiedSegmentIds.has(segment.id))
 							.map((segment) => segment.id)
 					: [];
@@ -730,8 +826,9 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				after,
 				target: currentLevels.target,
 				segments: index.segments.length,
-				pool: pool.length,
-				poolTokens: Math.ceil(poolTokens * ratio),
+				pool: triedPool.length || pool.length,
+				poolTokens: Math.ceil((totalPoolTokens || poolTokens) * ratio),
+				waves: wavesRun,
 				selected,
 				calls: usage.calls,
 				inputTokens: usage.inputTokens,
@@ -1276,6 +1373,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			// 1. Candidate pool & protected counts
 			const index = indexSegments(projectionEntries, {
 				keepRecentToolRounds: activeConfig.protection.keepRecentToolRounds,
+				contextWindow: window,
 			});
 			const episodes = index.segments.filter((segment) => segment.kind === "episode").length;
 			const roundRuns = index.segments.length - episodes;

@@ -804,6 +804,37 @@ describe("codex-settings style TUI settings menu & store", () => {
 		expect(backfilled.pool.map((s) => s.id)).toContain("old_1");
 	});
 
+	it("summarizes pure-text error results in completed earlier episodes while protecting errors in the active episode, and scales segment caps on 1M windows", () => {
+		const entries = [
+			user("old completed task"),
+			call("old_ok"), result("old_ok"),
+			call("old_err"), result("old_err", { isError: true }),
+			answer("old task resolved"),
+			user("active task"),
+			call("cur_err"), result("cur_err", { isError: true }),
+			call("cur_ok"), result("cur_ok"),
+		];
+		const index = indexSegments(entries, { keepRecentToolRounds: 1, minSegmentTokens: 1 });
+		// The completed episode containing old_err is indexed as a single summarizable episode.
+		expect(index.segments.some((s) => s.kind === "episode")).toBe(true);
+		// The active episode's error result (cur_err) remains strictly protected.
+		expect(index.kept.error_result).toBe(1);
+
+		// On a 1M context window, 15 consecutive rounds fit in a single segment (default 16 rounds / 80k tokens cap).
+		const manyRounds = [
+			user("big task"),
+			...Array.from({ length: 15 }, (_, i) => [call(`m${i}`), result(`m${i}`)]).flat(),
+			call("recent"), result("recent"),
+		];
+		const bigWindowIndex = indexSegments(manyRounds, {
+			keepRecentToolRounds: 1,
+			contextWindow: 1_048_576,
+			minSegmentTokens: 1,
+		});
+		expect(bigWindowIndex.segments).toHaveLength(1);
+		expect(bigWindowIndex.segments[0]!.messages).toHaveLength(30);
+	});
+
 
 	it("classifies per-call timeout as retryable error in completeText and keeps transient retries from starving regeneration", async () => {
 		const { completeText } = await import("../src/sol-pi/extensions/live-compact/model-call.ts");
