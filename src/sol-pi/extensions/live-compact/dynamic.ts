@@ -1263,53 +1263,80 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 
 		// Before an interrupted or out-of-boundary Active batch is persisted, send its edits in memory
 		// on EVERY request (both user and toolResult) so context versions are strictly monotonic.
+		let cachedContextScan:
+			| {
+					key: string;
+					replace: Map<string, unknown>;
+					omit: Set<string>;
+			  }
+			| undefined;
+
 		pi.on("context", (event, ctx) => {
-			const branch = ctx.sessionManager.getBranch();
-			const incomplete = findIncompleteBatches(branch);
-			const byId = new Map(branch.map((entry) => [entry.id, entry]));
-			const latestEditByTarget = new Map<string, SessionEntry & { type: "context_edit" }>();
-			for (const entry of branch) {
-				if (entry.type === "context_edit") latestEditByTarget.set(entry.targetId, entry);
-			}
-			const replace = new Map<string, unknown>();
-			const omit = new Set<string>();
-			for (const edit of incomplete.flatMap((batch) => batch.remaining)) {
-				const entry = byId.get(edit.targetId);
-				if (!entry || entry.type !== "message") continue;
-				const key = messageKey(entry.message);
-				if (edit.replacement === null) omit.add(key);
-				else replace.set(key, edit.replacement.content);
-			}
-			// In-flight omission of any hallucinated assistant reply (`[Live Compact history summary ...]`
-			// or `[System note: ...]`), and header stripping for any legacy edited `role: "assistant"`
-			// episode summary so existing sessions cannot trigger few-shot imitation.
-			for (const entry of branch) {
-				if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-				const existingEdit = latestEditByTarget.get(entry.id);
-				if (existingEdit?.replacement === null) continue;
-				const content = (entry.message as { content?: unknown }).content;
-				if (!Array.isArray(content) || content.some((b: { type?: string }) => b?.type === "toolCall")) continue;
-				const extractText = (blocks: unknown): string =>
-					Array.isArray(blocks)
-						? blocks
-								.filter((b: { type?: string }) => b?.type === "text")
-								.map((b: { text?: unknown }) => (typeof b.text === "string" ? b.text : ""))
-								.join("\n")
-						: "";
-				if (existingEdit === undefined && !replace.has(messageKey(entry.message))) {
-					if (isHallucinatedSummaryText(extractText(content))) {
-						omit.add(messageKey(entry.message));
-					}
-				} else if (existingEdit?.replacement) {
-					const editedText = extractText((existingEdit.replacement as { content?: unknown }).content);
-					if (editedText.trimStart().startsWith(LEGACY_DISINFECT_PREFIX)) {
-						omit.add(messageKey(entry.message));
-					} else {
-						const stripped = stripSummaryHeader(editedText);
-						if (stripped !== undefined) {
-							replace.set(messageKey(entry.message), [{ type: "text", text: stripped }]);
+			const sm = ctx.sessionManager as typeof ctx.sessionManager & {
+				getLeafId?: () => string | null | undefined;
+				getSessionId?: () => string | undefined;
+				getEntryCount?: () => number;
+			};
+			const cacheKey =
+				typeof sm.getLeafId === "function"
+					? `${sm.getSessionId?.() ?? ""}|${sm.getLeafId() ?? ""}|${sm.getEntryCount?.() ?? ""}`
+					: undefined;
+			let replace: Map<string, unknown>;
+			let omit: Set<string>;
+			if (cacheKey !== undefined && cachedContextScan?.key === cacheKey) {
+				replace = cachedContextScan.replace;
+				omit = cachedContextScan.omit;
+			} else {
+				const branch = ctx.sessionManager.getBranch();
+				const incomplete = findIncompleteBatches(branch);
+				const byId = new Map(branch.map((entry) => [entry.id, entry]));
+				const latestEditByTarget = new Map<string, SessionEntry & { type: "context_edit" }>();
+				for (const entry of branch) {
+					if (entry.type === "context_edit") latestEditByTarget.set(entry.targetId, entry);
+				}
+				replace = new Map<string, unknown>();
+				omit = new Set<string>();
+				for (const edit of incomplete.flatMap((batch) => batch.remaining)) {
+					const entry = byId.get(edit.targetId);
+					if (!entry || entry.type !== "message") continue;
+					const key = messageKey(entry.message);
+					if (edit.replacement === null) omit.add(key);
+					else replace.set(key, edit.replacement.content);
+				}
+				// In-flight omission of any hallucinated assistant reply (`[Live Compact history summary ...]`
+				// or `[System note: ...]`), and header stripping for any legacy edited `role: "assistant"`
+				// episode summary so existing sessions cannot trigger few-shot imitation.
+				for (const entry of branch) {
+					if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+					const existingEdit = latestEditByTarget.get(entry.id);
+					if (existingEdit?.replacement === null) continue;
+					const content = (entry.message as { content?: unknown }).content;
+					if (!Array.isArray(content) || content.some((b: { type?: string }) => b?.type === "toolCall")) continue;
+					const extractText = (blocks: unknown): string =>
+						Array.isArray(blocks)
+							? blocks
+									.filter((b: { type?: string }) => b?.type === "text")
+									.map((b: { text?: unknown }) => (typeof b.text === "string" ? b.text : ""))
+									.join("\n")
+							: "";
+					if (existingEdit === undefined && !replace.has(messageKey(entry.message))) {
+						if (isHallucinatedSummaryText(extractText(content))) {
+							omit.add(messageKey(entry.message));
+						}
+					} else if (existingEdit?.replacement) {
+						const editedText = extractText((existingEdit.replacement as { content?: unknown }).content);
+						if (editedText.trimStart().startsWith(LEGACY_DISINFECT_PREFIX)) {
+							omit.add(messageKey(entry.message));
+						} else {
+							const stripped = stripSummaryHeader(editedText);
+							if (stripped !== undefined) {
+								replace.set(messageKey(entry.message), [{ type: "text", text: stripped }]);
+							}
 						}
 					}
+				}
+				if (cacheKey !== undefined) {
+					cachedContextScan = { key: cacheKey, replace, omit };
 				}
 			}
 			const injectReminder = pendingRetryReminder;

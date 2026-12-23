@@ -268,7 +268,11 @@ export function createOnlineContextCompactExtension(options: OnlineContextCompac
 			requestPending = false;
 			ensureRestored(context);
 			state = recordProviderRequest(state, contextTokens(context));
-			save();
+			// Skip per-request JSONL persistence when Live Compact owns compaction, avoiding
+			// thousands of redundant state entries in long sessions.
+			if (options.economicCompaction !== false) {
+				save();
+			}
 		});
 
 		// The assistant message ends the request a context event started, whether or not it reached
