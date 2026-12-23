@@ -376,6 +376,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			running = false;
 			inToolLoop = false;
 			stagedBgResult = undefined;
+			levels = undefined;
 			calibration = undefined;
 			lastAfter = undefined;
 			skippedCounts.clear();
@@ -391,7 +392,43 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 		pi.on("session_start", resetAndShow);
 		pi.on("session_tree", resetAndShow);
 		pi.on("session_compact", resetAndShow);
-		pi.on("model_select", resetAndShow);
+		pi.on("model_select", (event, ctx) => {
+			reset();
+			configResolver.prime(configPathOf(ctx));
+			const modelEvent = event as {
+				readonly model?: { readonly id?: string; readonly provider?: string; readonly contextWindow?: number; readonly maxTokens?: number };
+				readonly previousModel?: { readonly contextWindow?: number };
+				readonly source?: string;
+			};
+			const targetModel = modelEvent?.model ?? ctx.model;
+			const nextLevels = pressureLevels(
+				targetModel?.contextWindow,
+				targetModel?.maxTokens,
+				effectiveConfig(ctx),
+				piCompactionReserve(pi, ctx),
+			);
+			levels = nextLevels;
+			showBarStatus(ctx);
+			if (!nextLevels || modelEvent?.source === "restore") return;
+			const measured = liveTokens(ctx);
+			if (!measured || measured.projected <= 0) return;
+			const window = nextLevels.contextWindow;
+			const label = targetModel?.id ?? "new model";
+			const windowLabel = `${Math.round(window / 1_000).toLocaleString("en-US")}K`;
+			if (measured.projected > nextLevels.safeInputLimit) {
+				notify(
+					ctx,
+					`Ambient Compact: switched to ${label} (${windowLabel} window); current context (~${measured.projected.toLocaleString("en-US")} tokens, ${percent(measured.projected, window)}) exceeds its safe input limit (${percent(nextLevels.safeInputLimit, window)}). Sending a message will run pre-send compaction toward ${percent(nextLevels.target, window)}; /fork or switch back first if this is temporary.`,
+					"warning",
+				);
+			} else if (measured.projected >= nextLevels.start) {
+				notify(
+					ctx,
+					`Ambient Compact: switched to ${label} (${windowLabel} window); current context (~${measured.projected.toLocaleString("en-US")} tokens, ${percent(measured.projected, window)}) is at/above trigger (${percent(nextLevels.start, window)}, target ${percent(nextLevels.target, window)}). Next turn will trigger compaction; /fork or switch back first if this is temporary.`,
+					"warning",
+				);
+			}
+		});
 		pi.on("session_shutdown", () => {
 			bgAbort?.abort();
 			bgAbort = undefined;
@@ -410,12 +447,30 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 		const levelsFor = (ctx: ExtensionContext) =>
 			pressureLevels(ctx.model?.contextWindow, ctx.model?.maxTokens, effectiveConfig(ctx), piCompactionReserve(pi, ctx));
 
+		const hasEditsAfterLastAssistant = (branch: readonly SessionEntry[] | undefined): boolean => {
+			if (!branch) return false;
+			for (let i = branch.length - 1; i >= 0; i -= 1) {
+				const entry = branch[i]!;
+				if (entry.type === "message" && entry.message.role === "assistant") return false;
+				if (
+					entry.type === "context_edit" ||
+					entry.type === "compaction" ||
+					(entry.type === "custom" && entry.customType === BATCH_BEGIN)
+				) {
+					return true;
+				}
+			}
+			return false;
+		};
+
 		const measureProjection = (
 			messages: readonly AgentMessage[],
 			updateCalibration: boolean,
+			branch?: readonly SessionEntry[],
 		): { readonly projected: number; readonly ratio: number } => {
+			const editedAfter = hasEditsAfterLastAssistant(branch);
 			const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
-			const realInput = lastAssistant >= 0 ? requestInputTokens(messages[lastAssistant]!) : undefined;
+			const realInput = !editedAfter && lastAssistant >= 0 ? requestInputTokens(messages[lastAssistant]!) : undefined;
 			const sample = calibrationSample(realInput, estimateMessagesTokens(messages.slice(0, Math.max(0, lastAssistant))));
 			if (updateCalibration && sample !== undefined) calibration = ema(calibration, sample);
 			const ratio = calibration ?? sample ?? 1;
@@ -424,6 +479,18 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					? realInput + Math.ceil(estimateMessagesTokens(messages.slice(lastAssistant)) * ratio)
 					: Math.ceil(estimateMessagesTokens(messages) * ratio);
 			return { projected, ratio };
+		};
+
+		const liveTokens = (ctx: ExtensionContext): { readonly projected: number; readonly ratio: number } | undefined => {
+			if (lastAfter !== undefined) return { projected: lastAfter, ratio: calibration ?? 1 };
+			if (typeof ctx.sessionManager.buildSessionProjection !== "function") return undefined;
+			try {
+				const projection = effectiveProjection(ctx);
+				if (projection.messages.length === 0) return undefined;
+				return measureProjection(projection.messages, false, ctx.sessionManager.getBranch());
+			} catch {
+				return undefined;
+			}
 		};
 
 		/**
@@ -887,7 +954,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			running = true;
 			try {
 				const projection = effectiveProjection(ctx);
-				const projected = lastAfter ?? measureProjection(projection.messages, true).projected;
+				const projected = lastAfter ?? measureProjection(projection.messages, true, ctx.sessionManager.getBranch()).projected;
 				const result = await runCycle(
 					ctx,
 					trigger,
@@ -1271,26 +1338,37 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			return { messages: filtered };
 		});
 
-		// An input that cannot fit first gets an immediate cycle; if it still cannot fit, it is not sent.
+		// An input that cannot fit (including right after switching to a smaller-window model) first gets
+		// an immediate cycle; if it still cannot fit, it is not sent.
 		pi.on("input", async (event, ctx) => {
-			if (!levels || lastAfter === undefined) return;
+			const currentLevels = levelsFor(ctx) ?? levels;
+			if (!currentLevels) return;
+			levels = currentLevels;
+			const measured = liveTokens(ctx);
+			if (!measured) return;
 			const images = Array.isArray((event as { images?: unknown[] }).images) ? (event as { images: unknown[] }).images.length : 0;
-			const incoming = Math.ceil((estimateTextTokens(event.text) + (images * IMAGE_CHARS) / CHARS_PER_TOKEN) * (calibration ?? 1));
-			if (lastAfter + incoming <= levels.safeInputLimit) return;
+			const incoming = Math.ceil((estimateTextTokens(event.text) + (images * IMAGE_CHARS) / CHARS_PER_TOKEN) * measured.ratio);
+			if (measured.projected + incoming <= currentLevels.safeInputLimit) return;
 			const attempt = await runOutsideBoundary(ctx, "input");
-			if (lastAfter + incoming <= levels.safeInputLimit) return;
+			const afterTokens = lastAfter ?? liveTokens(ctx)?.projected ?? measured.projected;
+			if (afterTokens + incoming <= currentLevels.safeInputLimit) return;
 			notify(
 				ctx,
-				`Ambient Compact: this input (~${incoming} tokens) does not fit the remaining context (${percent(lastAfter, levels.contextWindow)} used, safe limit ${percent(levels.safeInputLimit, levels.contextWindow)})${typeof attempt === "string" ? "" : `; maintenance: ${attempt.outcome === "skipped" ? attempt.reason : attempt.outcome}`}. It was not sent; shorten it, or run /compact.`,
+				`Ambient Compact: this input (~${incoming} tokens) does not fit the remaining context (${percent(afterTokens, currentLevels.contextWindow)} used, safe limit ${percent(currentLevels.safeInputLimit, currentLevels.contextWindow)})${typeof attempt === "string" ? "" : `; maintenance: ${attempt.outcome === "skipped" ? attempt.reason : attempt.outcome}`}. It was not sent; shorten it, or run /compact.`,
 				"warning",
 			);
 			return { action: "handled" as const };
 		});
 
-		// Pi's own threshold compaction summarizes almost everything; skip it while the request fits.
-		pi.on("session_before_compact", (event) => {
-			if (event.reason !== "threshold" || !levels || lastAfter === undefined) return;
-			return lastAfter <= levels.safeInputLimit ? { cancel: true } : undefined;
+		// Pi's own threshold compaction summarizes almost everything; skip it while the effective context
+		// (including any just-queued Ambient Compact batch) fits the current model's safe input limit.
+		pi.on("session_before_compact", (event, ctx) => {
+			if (event.reason !== "threshold") return;
+			const currentLevels = levelsFor(ctx) ?? levels;
+			if (!currentLevels) return;
+			const current = lastAfter ?? liveTokens(ctx)?.projected;
+			if (current === undefined) return;
+			return current <= currentLevels.safeInputLimit ? { cancel: true } : undefined;
 		});
 
 		pi.registerTool({
@@ -1362,7 +1440,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				try {
 					const projection = effectiveProjection(ctx);
 					projectionEntries = projection.entries;
-					const measured = measureProjection(projection.messages, false);
+					const measured = measureProjection(projection.messages, false, branch);
 					if (currentTokens === undefined) currentTokens = measured.projected;
 					ratio = measured.ratio;
 				} catch {

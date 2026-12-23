@@ -71,6 +71,7 @@ type Run = {
 	readonly statuses: string[];
 	readonly prompt: (text: string, responses: FauxResponseStep[]) => Promise<void>;
 	readonly pending: () => number;
+	readonly switchToSecondaryModel: () => Promise<void>;
 	readonly dispose: () => Promise<void>;
 };
 
@@ -92,13 +93,23 @@ async function session(options: {
 	readonly withUi?: boolean;
 	readonly backgroundCycles?: boolean;
 	readonly contextWindow?: number;
+	readonly secondaryWindow?: number;
 }): Promise<Run> {
 	runs += 1;
 	const name = `dyn-${runs}`;
 	const cwd = options.cwd ?? (await mkdtemp(join(tmpdir(), "sol-pi-dynamic-")));
 	const agentDir = join(cwd, `agent-${runs}`);
 	await mkdir(agentDir, { recursive: true });
-	const faux = fauxProvider({ provider: `${name}-work`, api: `${name}-api`, models: [{ id: `${name}-model`, contextWindow: options.contextWindow ?? WINDOW, maxTokens: 1_024 }] });
+	const faux = fauxProvider({
+		provider: `${name}-work`,
+		api: `${name}-api`,
+		models: [
+			{ id: `${name}-model`, contextWindow: options.contextWindow ?? WINDOW, maxTokens: 1_024 },
+			...(options.secondaryWindow
+				? [{ id: `${name}-small`, contextWindow: options.secondaryWindow, maxTokens: 1_024 }]
+				: []),
+		],
+	});
 	const summary = fauxProvider({ provider: `${name}-summary`, api: `${name}-summary-api`, models: [{ id: `${name}-summary-model`, contextWindow: 200_000, maxTokens: 8_000 }] });
 	if (options.summaryResponses) summary.setResponses(options.summaryResponses);
 	const requests: Message[][] = [];
@@ -193,6 +204,11 @@ async function session(options: {
 			);
 			// Extension commands are recognized only with template expansion on.
 			await agent.prompt(text, { expandPromptTemplates: text.startsWith("/"), source: "interactive" });
+		},
+		switchToSecondaryModel: async () => {
+			const small = faux.getModel(`${name}-small`);
+			if (!small) throw new Error("secondaryWindow not configured");
+			await agent.setModel(small);
 		},
 		dispose: async () => {
 			agent.dispose();
@@ -796,6 +812,47 @@ describe("dynamic-ai commands and recovery at the limit", () => {
 			expect(committed).toBeDefined();
 			expect(committed!.selected).toBe(10);
 			expect(committed!.reason).toContain("wave 2 stopped: wave 2 rate limit 429");
+		} finally {
+			await run.dispose();
+		}
+	});
+
+	it("warns on switching to a smaller-window model and runs pre-send Ambient Compact instead of letting Pi native compaction run", async () => {
+		const run = await session({
+			contextWindow: 60_000,
+			secondaryWindow: 14_000,
+			withUi: true,
+			compaction: { enabled: true, reserveTokens: 1_024, keepRecentTokens: 1_000 },
+			live: {
+				thresholds: { targetRatio: 0.35, startRatio: 0.6, ceilingRatio: 0.8 },
+				protection: { keepRecentToolRounds: 1 },
+			},
+		});
+		try {
+			// Build ~20k tokens in the 60k window (~33% < 60% trigger: zero compactions while on the large model).
+			for (let i = 1; i <= 8; i += 1) {
+				await run.prompt(`large ${i}`, [dump(`l${i}`, 8), fauxAssistantMessage(`large ${i} done`)]);
+			}
+			expect(run.reports.some((r) => r.outcome === "committed")).toBe(false);
+
+			// Switch from 60k model to 14k model: immediately warns that current context exceeds the new safe limit.
+			await run.switchToSecondaryModel();
+			expect(
+				run.notices.some(
+					(n) => n.includes("switched to") && n.includes("exceeds its safe input limit") && n.includes("pre-send compaction"),
+				),
+			).toBe(true);
+
+			// First prompt on the smaller model runs pre-send Ambient Compact in `input`, cancels Pi native deep compaction,
+			// and sends the compacted context cleanly to the smaller model!
+			await run.prompt("continue on small model", [fauxAssistantMessage("ok on small model")]);
+			expect(run.reports.some((r) => r.boundary === "input" && r.outcome === "committed")).toBe(true);
+			// Native Pi compaction was never allowed to truncate the session.
+			expect(run.sessionManager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
+			const smallReq = textOf(run.requests.at(-1)!);
+			expect(smallReq).toContain("Live Compact history summary v1");
+			expect(smallReq).not.toContain("l1 line 0000");
+			expect(validateToolPairing(run.requests.at(-1)! as AgentMessage[])).toEqual([]);
 		} finally {
 			await run.dispose();
 		}
