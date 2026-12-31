@@ -197,12 +197,50 @@ describe("AI planner", () => {
 	it("treats a truncated, malformed, or verdict-less answer as no result", async () => {
 		const truncated = fakeComplete([{ text: select([episode.id, "x"]), stopReason: "length" }]);
 		expect((await createAiPlanner({ config, complete: truncated.complete })(request(), ctx)).selections).toEqual([]);
-		const malformed = fakeComplete([{ text: "I would summarize episode one." }]);
+		const malformed = fakeComplete([
+			{ text: "I would summarize episode one." },
+			{ text: "Still not valid json." },
+		]);
 		const plan = await createAiPlanner({ config, complete: malformed.complete })(request(), ctx);
 		expect(plan.selections).toEqual([]);
+		expect(plan.failure).toBe("generation answer was not the expected JSON");
 		expect(plan.notes).toContain("generation answer was not the expected JSON");
 		const missing = fakeComplete([{ text: select([episode.id, "x"]) }, { text: verdicts() }, { text: select() }]);
 		expect((await createAiPlanner({ config, complete: missing.complete })(request(), ctx)).selections).toEqual([]);
+	});
+
+	it("extracts JSON with trailing prose/commas and retries once on malformed generation JSON", async () => {
+		const { parseJsonObject } = await import("../src/sol-pi/extensions/live-compact/ai-planner.ts");
+		const messy = `Here is the plan:\n{"selections":[{"segment":"${episode.id}","summary":"Done.",},]}\nNote: skipped {extra} braces.`;
+		expect(parseJsonObject(messy)).toEqual({ selections: [{ segment: episode.id, summary: "Done." }] });
+
+		// Generation first emits broken JSON; planner automatically sends 1 strict-JSON format repair retry and succeeds.
+		const { complete, prompts } = fakeComplete([
+			{ text: "Not JSON at all!" },
+			{ text: select([episode.id, "Task A dumped a1-a3."]) },
+			{ text: verdicts([episode.id, true]) },
+		]);
+		const plan = await createAiPlanner({ config, complete })(request(), ctx);
+		expect(plan.failure).toBeUndefined();
+		expect(plan.selections).toHaveLength(1);
+		expect(prompts[1]).toContain("Your previous response was not valid JSON");
+	});
+
+	it("expands per-wave segment count beyond 10 for many small segments toward a large gap", async () => {
+		const { MAX_POOL_SEGMENTS, MAX_SMALL_POOL_SEGMENTS, selectCandidatePool } = await import(
+			"../src/sol-pi/extensions/live-compact/dynamic.ts"
+		);
+		const seg = (id: string, tokens: number): Segment => ({
+			id,
+			kind: "rounds",
+			messages: [],
+			tokens,
+			episodeStart: 0,
+		});
+		const smallMany = Array.from({ length: 25 }, (_, i) => seg(`small_${i}`, 4_000));
+		const expanded = selectCandidatePool(smallMany, { goal: 240_000, ratio: 1 });
+		expect(expanded.pool.length).toBeGreaterThan(MAX_POOL_SEGMENTS);
+		expect(expanded.pool.length).toBeLessThanOrEqual(MAX_SMALL_POOL_SEGMENTS);
 	});
 
 	it("rejects unknown, duplicate, empty, and oversized summaries", () => {

@@ -86,8 +86,12 @@ export const MAX_POOL_TOKENS = 150_000;
 export const MAX_DYNAMIC_POOL_TOKENS = 350_000;
 /** Maximum number of segments handed to one planning call to prevent hex-ID confusion and output truncation. */
 export const MAX_POOL_SEGMENTS = 10;
-/** Maximum planning waves chained within one maintenance cycle before committing a single merged batch. */
-export const MAX_WAVES_PER_CYCLE = 4;
+/** Expanded per-wave segment cap when compacting many small segments (<= 10k tokens each) toward a large gap. */
+export const MAX_SMALL_POOL_SEGMENTS = 18;
+/** Maximum planning waves chained within one automatic maintenance cycle before committing a single merged batch. */
+export const MAX_WAVES_PER_CYCLE = 6;
+/** Maximum planning waves chained for explicit `/ambient-compact now` or pre-send safety admission cycles. */
+export const MAX_FORCE_WAVES_PER_CYCLE = 12;
 /** Above the urgent level, a failed cycle is retried after this long without waiting for growth. */
 export const URGENT_RETRY_MS = 120_000;
 
@@ -257,7 +261,8 @@ export function selectCandidatePool(
 	const maxPoolTokens =
 		options.maxPoolTokens ??
 		Math.min(MAX_DYNAMIC_POOL_TOKENS, Math.max(MAX_POOL_TOKENS, Math.ceil(options.goal * 2)));
-	const maxSegments = options.maxSegments ?? MAX_POOL_SEGMENTS;
+	const baseMaxSegments = options.maxSegments ?? MAX_POOL_SEGMENTS;
+	const allowSmallExpansion = options.maxSegments === undefined && options.goal >= 100_000;
 	const minTokens = options.minTokens ?? 1;
 	const lastEditedIndex = options.lastEditedIndex ?? -1;
 	const { goal, ratio, skippedCounts, preferTail, force } = options;
@@ -288,18 +293,30 @@ export function selectCandidatePool(
 	const selectedIds = new Set<string>();
 	const ordered: Segment[] = [];
 	let poolTokens = 0;
+	let estSummaryTokens = 0;
 	const targetCap = Math.min(maxPoolTokens, Math.max(minTokens, goal * 1.5));
 	const tryAdd = (candidates: readonly Segment[], reverseOrder = false) => {
 		const list = reverseOrder ? [...candidates].reverse() : candidates;
 		const picked: Segment[] = [];
 		for (const segment of list) {
 			if (selectedIds.has(segment.id)) continue;
-			if (selectedIds.size >= maxSegments) break;
+			const segSummaryCap = Math.min(4_000, Math.max(300, Math.ceil(segment.tokens * 0.15)));
+			if (selectedIds.size >= baseMaxSegments) {
+				if (
+					!allowSmallExpansion ||
+					selectedIds.size >= MAX_SMALL_POOL_SEGMENTS ||
+					segment.tokens * ratio > 10_000 ||
+					estSummaryTokens + segSummaryCap > 9_000
+				) {
+					break;
+				}
+			}
 			if (selectedIds.size > 0 && poolTokens * ratio >= goal * 1.5) break;
 			if ((poolTokens + segment.tokens) * ratio > maxPoolTokens) continue;
 			selectedIds.add(segment.id);
 			picked.push(segment);
 			poolTokens += segment.tokens;
+			estSummaryTokens += segSummaryCap;
 		}
 		if (reverseOrder) picked.reverse();
 		ordered.push(...picked);
@@ -693,24 +710,44 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			const allArchived: ArchivedSegment[] = [];
 			const handledIds = new Set<string>();
 			const triedPool: Segment[] = [];
+			const contentRejectedPool: Segment[] = [];
 			const waveNotes: string[] = [];
 			let totalCalls = 0;
 			let totalInputTokens = 0;
 			let totalOutputTokens = 0;
 			let totalPoolTokens = 0;
 			let waveFailure: string | undefined;
+			let stopReason: string | undefined;
+			let consecutiveProtocolFailures = 0;
 			let wavesRun = 0;
 			const origMessages = index.messages.map((item) => item.message);
 			const origTokens = estimateMessagesTokens(origMessages);
 			const preexistingIssues = validateToolPairing(origMessages).length;
 			const cycleAbort = cycleSignal(signalOverride ?? ctx.signal, timeoutMs);
 			const waveGapFloor = Math.max(2_000, Math.ceil(window * 0.05));
+			const maxWaves = force ? MAX_FORCE_WAVES_PER_CYCLE : MAX_WAVES_PER_CYCLE;
+			const pickNextWave = (leftToReclaim: number): { readonly pool: Segment[]; readonly poolTokens: number } => {
+				const remainingSegments = index.segments.filter((segment) => !handledIds.has(segment.id));
+				if (remainingSegments.length === 0) return { pool: [], poolTokens: 0 };
+				return selectCandidatePool(remainingSegments, {
+					goal: leftToReclaim,
+					ratio,
+					minTokens: 1,
+					skippedCounts: skipMap,
+					lastEditedIndex: index.lastEditedIndex,
+					preferTail: !force,
+					force,
+				});
+			};
 			try {
 				const root = runtimeRoot(ctx);
 				let wavePool = pool;
 				let wavePoolTokens = poolTokens;
-				for (let wave = 0; wave < MAX_WAVES_PER_CYCLE && wavePool.length > 0; wave += 1) {
-					if (wave > 0 && cycleAbort.aborted) break;
+				for (let wave = 0; wave < maxWaves && wavePool.length > 0; wave += 1) {
+					if (wave > 0 && cycleAbort.aborted) {
+						stopReason = "cycle timeout or cancelled";
+						break;
+					}
 					wavesRun = wave + 1;
 					triedPool.push(...wavePool);
 					totalPoolTokens += wavePoolTokens;
@@ -737,12 +774,18 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 							ctx,
 						);
 					} catch (waveError) {
-						if (allArchived.length > 0) {
-							// Keep already-verified earlier waves rather than discarding completed work.
-							waveNotes.push(
-								`wave ${wave + 1} stopped: ${waveError instanceof Error ? waveError.message : String(waveError)}`,
-							);
-							break;
+						const errMsg = waveError instanceof Error ? waveError.message : String(waveError);
+						const nextCandidate = pickNextWave(remainingGoal);
+						if (allArchived.length > 0 || (consecutiveProtocolFailures + 1 < 2 && nextCandidate.pool.length > 0 && !cycleAbort.aborted)) {
+							// Keep already-verified earlier waves and/or move past a protocol-failing wave without
+							// penalizing its segments in skippedSegmentIds.
+							waveNotes.push(`wave ${wave + 1} stopped: ${errMsg}`);
+							stopReason = `wave ${wave + 1} stopped: ${errMsg}`;
+							consecutiveProtocolFailures += 1;
+							if (consecutiveProtocolFailures >= 2 || cycleAbort.aborted || nextCandidate.pool.length === 0) break;
+							wavePool = nextCandidate.pool;
+							wavePoolTokens = nextCandidate.poolTokens;
+							continue;
 						}
 						throw waveError;
 					}
@@ -752,11 +795,31 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					if (plan.failure) waveFailure = plan.failure;
 					waveNotes.push(...plan.notes);
 
+					const isProtocolFailure = Boolean(plan.failure);
+					if (!isProtocolFailure) {
+						consecutiveProtocolFailures = 0;
+						contentRejectedPool.push(...wavePool);
+					} else {
+						consecutiveProtocolFailures += 1;
+						stopReason = `wave ${wave + 1}: ${plan.failure}`;
+					}
+
 					const bySegment = new Map(wavePool.map((segment) => [segment.id, segment]));
 					const chosen = plan.selections.filter(
 						(selection) => bySegment.has(selection.segmentId) && selection.summary.trim().length > 0,
 					);
-					if (chosen.length === 0) break;
+					if (chosen.length === 0) {
+						if (isProtocolFailure) {
+							if (consecutiveProtocolFailures >= 2 || cycleAbort.aborted) break;
+							const nextWave = pickNextWave(remainingGoal);
+							if (nextWave.pool.length === 0) break;
+							wavePool = nextWave.pool;
+							wavePoolTokens = nextWave.poolTokens;
+							continue;
+						}
+						stopReason = `wave ${wave + 1}: planner chose 0 segments`;
+						break;
+					}
 
 					let waveAdded = 0;
 					for (const selection of chosen) {
@@ -788,18 +851,23 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					after = projected - Math.floor(savedSoFar * ratio);
 
 					const leftToReclaim = goal - (projected - after);
-					if (leftToReclaim <= waveGapFloor || cycleAbort.aborted) break;
-					const remainingSegments = index.segments.filter((segment) => !handledIds.has(segment.id));
-					if (remainingSegments.length === 0) break;
-					const nextWave = selectCandidatePool(remainingSegments, {
-						goal: leftToReclaim,
-						ratio,
-						minTokens: 1,
-						skippedCounts: skipMap,
-						lastEditedIndex: index.lastEditedIndex,
-						preferTail: !force,
-						force,
-					});
+					if (leftToReclaim <= waveGapFloor) {
+						stopReason = undefined;
+						break;
+					}
+					if (cycleAbort.aborted) {
+						stopReason = "cycle timeout or cancelled";
+						break;
+					}
+					if (wave + 1 >= maxWaves) {
+						stopReason = `reached ${maxWaves}-wave limit`;
+						break;
+					}
+					const nextWave = pickNextWave(leftToReclaim);
+					if (nextWave.pool.length === 0) {
+						stopReason = "no more eligible segments";
+						break;
+					}
 					wavePool = nextWave.pool;
 					wavePoolTokens = nextWave.poolTokens;
 				}
@@ -859,13 +927,22 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				showBarStatus(ctx);
 			}
 
+			let partialSummary: string | undefined;
+			if (outcome === "committed" && after > currentLevels.target * 1.1) {
+				const aboveTargetK = Math.max(1, Math.round((after - currentLevels.target) / 1_000));
+				partialSummary = `partial: ~${aboveTargetK}k above target ${percent(currentLevels.target, window)}${stopReason ? `; ${stopReason}` : ""}`;
+				note = note ? `${partialSummary} · ${note}` : partialSummary;
+			}
+
 			const batchId =
 				batch[0]?.type === "custom" && typeof (batch[0].data as { batchId?: unknown })?.batchId === "string"
 					? ((batch[0].data as { batchId: string }).batchId)
 					: undefined;
+			// Only segments rejected at the content level (valid JSON, planner skipped or verifier rejected)
+			// enter skippedSegmentIds; protocol/JSON-format/rate-limit failures never penalize their segments.
 			const uncommittedSegmentIds =
 				outcome !== "aborted" && outcome !== "failed"
-					? triedPool
+					? contentRejectedPool
 							.filter((segment) => !committedSegmentIds.has(segment.id) && !verifiedSegmentIds.has(segment.id))
 							.map((segment) => segment.id)
 					: [];
@@ -915,7 +992,11 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				usage,
 			};
 			if (outcome === "committed") {
-				notify(ctx, `Ambient Compact: summarized ${selected} history segment(s), ${percent(projected, window)} → ${percent(after, window)}.`, "info");
+				notify(
+					ctx,
+					`Ambient Compact: summarized ${selected} history segment(s), ${percent(projected, window)} → ${percent(after, window)}${partialSummary ? ` (${partialSummary})` : ""}.`,
+					"info",
+				);
 			} else if (outcome !== "aborted") {
 				noGain = { projected };
 				if (outcome === "failed") notify(ctx, `Ambient Compact: maintenance failed (${(note ?? "").slice(0, 200)}). History is unchanged.`, "warning");

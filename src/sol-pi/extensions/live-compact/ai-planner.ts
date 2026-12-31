@@ -145,21 +145,60 @@ function verifyPrompt(
 	);
 }
 
-/** The first JSON object in a model answer, fences allowed. */
+/** Extract the first valid JSON object from a model answer (fences, surrounding prose, and trailing commas tolerated). */
 export function parseJsonObject(text: string): Record<string, unknown> | undefined {
 	const tryParse = (candidate: string): Record<string, unknown> | undefined => {
-		try {
-			const value = JSON.parse(candidate) as unknown;
-			return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-		} catch {
-			return undefined;
+		const attempts = [candidate, candidate.replace(/,(\s*[}\]])/gu, "$1")];
+		for (const raw of attempts) {
+			try {
+				const value = JSON.parse(raw) as unknown;
+				if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+					return value as Record<string, unknown>;
+				}
+			} catch {
+				// try next candidate
+			}
 		}
+		return undefined;
 	};
 	for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/giu)) {
 		const parsed = tryParse((match[1] ?? "").trim());
 		if (parsed) return parsed;
 	}
 	const unfenced = text.replace(/```(?:json)?/giu, "");
+	// Balanced brace scan that respects JSON strings & escapes so trailing prose containing `{...}`
+	// never breaks parsing of an earlier valid JSON object.
+	const balancedObjects: Record<string, unknown>[] = [];
+	for (let i = 0; i < unfenced.length; i += 1) {
+		if (unfenced[i] !== "{") continue;
+		let depth = 0;
+		let inString = false;
+		let escaped = false;
+		for (let j = i; j < unfenced.length; j += 1) {
+			const ch = unfenced[j]!;
+			if (inString) {
+				if (escaped) escaped = false;
+				else if (ch === "\\") escaped = true;
+				else if (ch === '"') inString = false;
+			} else if (ch === '"') {
+				inString = true;
+			} else if (ch === "{") {
+				depth += 1;
+			} else if (ch === "}") {
+				depth -= 1;
+				if (depth === 0) {
+					const parsed = tryParse(unfenced.slice(i, j + 1));
+					if (parsed) {
+						if (Array.isArray(parsed.selections) || Array.isArray(parsed.verdicts)) return parsed;
+						balancedObjects.push(parsed);
+					}
+					i = j;
+					break;
+				}
+			}
+		}
+	}
+	if (balancedObjects.length > 0) return balancedObjects[0];
 	const start = unfenced.indexOf("{");
 	const end = unfenced.lastIndexOf("}");
 	if (start < 0 || end <= start) return undefined;
@@ -170,10 +209,12 @@ export function parseJsonObject(text: string): Record<string, unknown> | undefin
 export function parseSelections(
 	text: string,
 	candidates: ReadonlyMap<string, Segment>,
-): { readonly selections: PlanSelection[]; readonly notes: string[] } {
+): { readonly selections: PlanSelection[]; readonly notes: string[]; readonly invalidFormat?: boolean } {
 	const notes: string[] = [];
 	const parsed = parseJsonObject(text);
-	if (!parsed || !Array.isArray(parsed.selections)) return { selections: [], notes: ["generation answer was not the expected JSON"] };
+	if (!parsed || !Array.isArray(parsed.selections)) {
+		return { selections: [], notes: ["generation answer was not the expected JSON"], invalidFormat: true };
+	}
 	if (parsed.selections.length === 0) {
 		notes.push(`planner chose 0 of ${candidates.size} candidate segment(s)`);
 		return { selections: [], notes };
@@ -324,23 +365,36 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 					? `summarizing ${pending.length} segment(s) (~${pendingTokens.toLocaleString("en-US")} tokens)…`
 					: `regenerating ${pending.length} rejected summary(ies) (retry ${attempt}/${maxRegenerations})…`,
 			);
-			const generated = await call(
-				summaryModel,
-				routes.summary,
-				GENERATE_SYSTEM,
-				generatePrompt(pending, request.userTurns, request.reclaimTokens, {
-					feedback,
-					urgent: request.urgent,
-					usageRatio: request.usageRatio,
-				}),
-				generationTokens,
-			);
+			const promptText = generatePrompt(pending, request.userTurns, request.reclaimTokens, {
+				feedback,
+				urgent: request.urgent,
+				usageRatio: request.usageRatio,
+			});
+			let generated = await call(summaryModel, routes.summary, GENERATE_SYSTEM, promptText, generationTokens);
 			if (!generated.ok) {
 				failure = `generation stopped: ${generated.stopReason}${generated.errorMessage ? ` (${generated.errorMessage.slice(0, 300)})` : ""}`;
 				break;
 			}
-			const parsed = parseSelections(generated.text, new Map(pending.map((segment) => [segment.id, segment])));
+			const pendingMap = new Map(pending.map((segment) => [segment.id, segment]));
+			let parsed = parseSelections(generated.text, pendingMap);
+			if (parsed.invalidFormat && !request.signal.aborted) {
+				request.onProgress?.("generation output was not valid JSON, retrying with strict JSON format…");
+				const repairPrompt = `${promptText}\n\nIMPORTANT: Your previous response was not valid JSON. Output ONLY a single strictly valid JSON object matching {"selections":[{"segment":"<segment id>","summary":"<text>"}]} with all quotes and newlines properly escaped, and NO prose or markdown outside the JSON.`;
+				const repaired = await call(summaryModel, routes.summary, GENERATE_SYSTEM, repairPrompt, generationTokens);
+				// Format repair shares the generation step's logical slot (like transient/length retries).
+				logicalCalls -= 1;
+				if (!repaired.ok) {
+					failure = `generation stopped: ${repaired.stopReason}${repaired.errorMessage ? ` (${repaired.errorMessage.slice(0, 300)})` : ""}`;
+					break;
+				}
+				generated = repaired;
+				parsed = parseSelections(generated.text, pendingMap);
+			}
 			notes.push(...parsed.notes);
+			if (parsed.invalidFormat) {
+				failure = "generation answer was not the expected JSON";
+				break;
+			}
 			if (parsed.selections.length === 0) break;
 
 			const rawPairs = parsed.selections.map((selection) => ({
@@ -378,7 +432,30 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 				failure = `verification stopped: ${verified.stopReason}${verified.errorMessage ? ` (${verified.errorMessage.slice(0, 300)})` : ""}`;
 				break;
 			}
-			const verdicts = parseVerdicts(verified.text);
+			let verifiedText = verified.text;
+			let verifyJson = parseJsonObject(verifiedText);
+			if ((!verifyJson || !Array.isArray(verifyJson.verdicts)) && !request.signal.aborted) {
+				request.onProgress?.("verification output was not valid JSON, retrying with strict JSON format…");
+				const repairedVerify = await call(
+					verifyModel,
+					routes.verification,
+					VERIFY_SYSTEM,
+					`${verifyText}\n\nIMPORTANT: Your previous response was not valid JSON. Output ONLY a strictly valid JSON object matching {"verdicts":[{"segment":"<segment id>","ok":true,"problems":[]}]} with no extra prose.`,
+					outputBudget(routes.verification, verifyModel, verifyWanted),
+				);
+				logicalCalls -= 1;
+				if (!repairedVerify.ok) {
+					failure = `verification stopped: ${repairedVerify.stopReason}${repairedVerify.errorMessage ? ` (${repairedVerify.errorMessage.slice(0, 300)})` : ""}`;
+					break;
+				}
+				verifiedText = repairedVerify.text;
+				verifyJson = parseJsonObject(verifiedText);
+			}
+			if (!verifyJson || !Array.isArray(verifyJson.verdicts)) {
+				failure = "verification answer was not the expected JSON";
+				break;
+			}
+			const verdicts = parseVerdicts(verifiedText);
 			feedback = new Map();
 			for (const { selection } of pairs) {
 				const verdict = verdicts.get(selection.segmentId);

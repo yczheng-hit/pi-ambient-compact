@@ -858,4 +858,64 @@ describe("dynamic-ai commands and recovery at the limit", () => {
 		}
 	});
 
+	it("never penalizes protocol-failed wave segments in skippedSegmentIds and reports partial target gap reason", async () => {
+		const basePlanner = deterministicPlanner();
+		let waveCount = 0;
+		const wave2Ids: string[] = [];
+		const wave2JsonFailPlanner: Planner = async (req, ctx) => {
+			waveCount += 1;
+			if (waveCount === 2) {
+				wave2Ids.push(...req.candidates.map((s) => s.id));
+				return {
+					selections: [],
+					usage: { calls: 2, inputTokens: 100, outputTokens: 20 },
+					notes: ["generation answer was not the expected JSON"],
+					failure: "generation answer was not the expected JSON",
+				};
+			}
+			return basePlanner(req, ctx);
+		};
+		const run = await session({
+			contextWindow: 60_000,
+			withUi: true,
+			planner: wave2JsonFailPlanner,
+			live: {
+				thresholds: { targetRatio: 0.1, startRatio: 0.85, ceilingRatio: 0.9 },
+				protection: { keepRecentToolRounds: 1 },
+				maintenance: { cooldownRequests: 0, minSavingsRatio: 0.05 },
+			},
+		});
+		try {
+			// Build 16 episodes (~34k tokens in 60k window); Wave 1 summarizes 10 segments, Wave 2 fails JSON parse on the remaining 5.
+			for (let i = 1; i <= 16; i += 1) {
+				await run.prompt(`ep ${i}`, [dump(`p${i}`, 8), fauxAssistantMessage(`ep ${i} done`)]);
+			}
+			await run.prompt("/ambient-compact now", []);
+			expect(waveCount).toBe(2);
+			expect(wave2Ids.length).toBeGreaterThan(0);
+
+			// Wave 1's 10 segments are committed; Wave 2's JSON-failed segments are NOT put into skippedSegmentIds!
+			const lastState = run.sessionManager
+				.getBranch()
+				.filter((entry) => entry.type === "custom" && entry.customType === DYNAMIC_STATE_ENTRY)
+				.at(-1);
+			const stateData = lastState?.type === "custom" ? (lastState.data as { outcome?: string; skippedSegmentIds?: string[]; note?: string }) : undefined;
+			expect(stateData?.outcome).toBe("committed");
+			for (const id of wave2Ids) {
+				expect(stateData?.skippedSegmentIds ?? []).not.toContain(id);
+			}
+			// Because after > target * 1.1, notification and state note clearly explain the partial gap & wave 2 JSON failure.
+			expect(stateData?.note).toContain("partial:");
+			expect(stateData?.note).toContain("above target 10%");
+			expect(stateData?.note).toContain("wave 2: generation answer was not the expected JSON");
+			expect(
+				run.notices.some(
+					(n) => n.includes("partial:") && n.includes("wave 2: generation answer was not the expected JSON"),
+				),
+			).toBe(true);
+		} finally {
+			await run.dispose();
+		}
+	});
+
 });
