@@ -8,6 +8,7 @@ SoL-Pi is a Pi extension. It runs with the filesystem, process, network, and cre
 - ObservationPack stores large tool results under Pi's session directory.
 - Evidence-Preserving Reducer archives diagnostic logs locally and, when explicitly enabled, sends eligible logs through the configured reducer model using Pi-managed authentication.
 - The reducer skips text matching its likely-secret detector, but that detector is a precaution rather than a complete secret scanner. Do not enable remote reduction for workloads whose logs must remain local.
+- Ambient Compact `dynamic-ai` sends user request text and candidate history (including tool inputs and outputs) to the summary route. The verifier receives selected source segments and proposed summaries. Either route can use a different provider. Choose only providers approved for that history, or use `local-tools` for no extra model calls. Search within archives runs locally; the requesting agent receives the excerpts.
 - Online Context Compact stores plan and compaction state in Pi's session log; see below.
 - Project-local `.pi/sol-pi.json` files should be used only in trusted repositories.
 

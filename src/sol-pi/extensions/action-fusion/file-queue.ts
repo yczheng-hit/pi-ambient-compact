@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { VERSION } from "@earendil-works/pi-coding-agent";
 
 const queueTails = new Map<string, Promise<void>>();
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/gu;
@@ -31,8 +32,14 @@ export function normalizeWindowsShellPath(filePath: string): string {
 	return `${match[1].toUpperCase()}:\\${match[2]?.replaceAll("/", "\\") ?? ""}`;
 }
 
-export function resolveToolPath(cwd: string, filePath: string): string {
-	const stripped = normalizeWindowsShellPath(normalizeToolPath(filePath));
+/** Pi 1.11 stopped treating @ and Unicode spaces as prompt-completion syntax. */
+export function literalToolPaths(version: string): boolean {
+	const [major = 0, minor = 0] = version.split(".").map(Number);
+	return major > 1 || (major === 1 && minor >= 11);
+}
+
+export function resolveToolPath(cwd: string, filePath: string, version = VERSION): string {
+	const stripped = normalizeWindowsShellPath(literalToolPaths(version) ? filePath : normalizeToolPath(filePath));
 	// Pi accepts file URLs; the queue and hash guard must use the same target.
 	const expanded = stripped.startsWith("file://") ? fileURLToPath(stripped) : stripped;
 	if (expanded === "~") return homedir();
@@ -40,6 +47,23 @@ export function resolveToolPath(cwd: string, filePath: string): string {
 		return resolve(homedir(), expanded.slice(2));
 	}
 	return resolve(cwd, expanded);
+}
+
+/** A write creates the literal spelling. An edit can fall back to an existing
+ * plain-space spelling, but only when the requested directory entry is absent.
+ * Do not normalize spaces in the cwd or home directory. */
+export async function resolveEditPath(cwd: string, input: string): Promise<string> {
+	const exact = resolveToolPath(cwd, input);
+	if (!literalToolPaths(VERSION)) return exact;
+	const spelling = input.startsWith("file://") ? fileURLToPath(input) : input;
+	const plain = spelling.replace(UNICODE_SPACES, " ");
+	if (plain === spelling) return exact;
+	try {
+		await lstat(exact);
+	} catch (error) {
+		if (error instanceof Error && "code" in error && error.code === "ENOENT") return resolveToolPath(cwd, plain);
+	}
+	return exact;
 }
 
 function isMissingPathError(error: unknown): boolean {

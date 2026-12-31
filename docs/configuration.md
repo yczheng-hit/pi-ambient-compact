@@ -72,6 +72,8 @@ Live Compact is a high-retention mode for long sessions where retaining useful h
 
 A condensed result becomes a card with verbatim head and tail excerpts, its size, and its SHA-256. Its `obs_recall` id returns the archived original page by page. Each result is archived before its card is written. If archiving fails, the original stays in context.
 
+Both `obs_recall` and `context_recall` accept an optional `query` (literal, case-sensitive, up to 1024 UTF-8 bytes). Search returns short excerpts with byte offsets. Continue with the same query and `next_offset`, or omit the query and pass a match offset to read the surrounding original. Search is local to the named archive.
+
 Cards are written as `context_edit` session entries through Pi's public `turn_end` boundary. Pi's own compaction threshold, forks, tree navigation, and resumed sessions therefore see the same condensed context. Raw session entries are never modified. When a card's archive is missing, `obs_recall` rebuilds it from the matching raw tool result on the current branch, after checking the id and hash. This covers a fork or clone, which has a new session id and therefore a new runtime directory, and a session moved without its runtime directory.
 
 Requirements:
@@ -108,7 +110,7 @@ Requirements:
 | `limits.batchBudgetMs` | `50` | Cooperative time budget for one boundary's condensing. |
 | `budget.extraReserveTokens` | `0` | Extra input reserve on top of the automatic output reserve and margin. |
 
-Ratios are fractions (`0.7` is 70%) and must satisfy `0 < targetRatio <= startRatio < ceilingRatio < 1`. The safe input limit is the model window minus an output reserve (the model's `maxTokens`, at most 32,768 tokens and at most a quarter of the window), minus a 2% margin, minus `extraReserveTokens`. When Pi's auto-compaction is on, the levels must also stay under Pi's own compaction threshold, which is the window minus Pi's effective `compaction.reserveTokens` minus the same margin. Otherwise Pi's native compaction would run first, which matters for windows under about 82K tokens with Pi's default 16,384 reserve. If the configured ceiling exceeds the lower of the two limits, all levels are scaled down proportionally, and `/ambient-compact` says which limit applied. Right after Live Compact writes cards, Pi checks its own uncalibrated estimate instead of the provider's usage, so Live Compact keeps condensing eligible results until that estimate also fits under Pi's threshold. Unknown keys and invalid values are fatal, in both the runtime loader and `scripts/check-sol-pi-config.mjs`, which share one schema. The full schema, including the `summary`, `verification`, `background`, and remaining `limits` fields reserved for later stages, is in `docs/ambient-compact-config-plan.md` in the SoL-Pi repository.
+Ratios are fractions (`0.7` is 70%) and must satisfy `0 < targetRatio <= startRatio < ceilingRatio < 1`. The safe input limit is the model window minus an output reserve (the model's `maxTokens`, at most 32,768 tokens and at most a quarter of the window), minus a 2% margin, minus `extraReserveTokens`. When Pi's auto-compaction is on, the levels must also stay under Pi's own compaction threshold, which is the window minus Pi's effective `compaction.reserveTokens` minus the same margin. Otherwise Pi's native compaction would run first, which matters for windows under about 82K tokens with Pi's default 16,384 reserve. If the configured ceiling exceeds the lower of the two limits, all levels are scaled down proportionally, and `/ambient-compact` says which limit applied. Right after Live Compact writes cards, Pi checks its own uncalibrated estimate instead of the provider's usage, so Live Compact keeps condensing eligible results until that estimate also fits under Pi's threshold. Unknown keys and invalid values are fatal, in both the runtime loader and `scripts/check-sol-pi-config.mjs`, which share one schema. The full schema, including the `summary`, `verification`, `background`, and remaining `limits` fields reserved for later stages, is in `docs/live-compact-config-plan.md` in the SoL-Pi repository.
 
 These results are never condensed:
 
@@ -131,11 +133,11 @@ Current limits of this build:
 
 To validate a Live Compact profile, run `node scripts/check-sol-pi-config.mjs --config <file> --require-live-compact`. It fails unless `liveCompact.enabled` is `true`, and it cannot be combined with `--require-all-enabled`. [`sol-pi.live-compact.example.json`](../sol-pi.live-compact.example.json) is a ready profile.
 
-`/ambient-compact` shows the current levels, the context before and after the last boundary, condensed counts, calibration, and any shortfall. Decisions are logged without tool content to `live-compact/ledger.jsonl` under SoL-Pi's session-derived runtime directory. Configuration is read at extension startup; restart Pi after changing it. Condensed cards already in the session keep their content, and new settings apply to later decisions.
+`/ambient-compact` shows the current levels, the context before and after the last boundary, condensed counts, calibration, and any shortfall. Decisions are logged without tool content to `live-compact/ledger.jsonl` under SoL-Pi's session-derived runtime directory. Changing strategies requires saving to disk and running `/reload`; thresholds are read again on the next turn. Condensed cards already in the session keep their content, and new settings apply to later decisions.
 
 ### dynamic-ai strategy (experimental)
 
-`"strategy": "dynamic-ai"` replaces tool-result condensing with global maintenance cycles driven by an AI planner. It is opt-in. Without `strategy`, Live Compact keeps the `local-tools` behavior above. The design and its verification are in `docs/ambient-compact-dynamic-plan.md` in the SoL-Pi repository. It has passed automated tests only; comparisons against real providers (stage G4) are still pending.
+`"strategy": "dynamic-ai"` replaces tool-result condensing with global maintenance cycles driven by an AI planner. It is opt-in. Without `strategy`, Live Compact keeps the `local-tools` behavior above. The design and its verification are in `docs/live-compact-dynamic-plan.md` in the SoL-Pi repository. It has passed automated tests only; comparisons against real providers (stage G4) are still pending.
 
 ```json
 {
@@ -166,12 +168,12 @@ A cycle runs these steps:
    - user turns;
    - system messages;
    - already edited messages;
-   - rounds with an error result, non-text content, unpaired calls, or a failed assistant message;
+   - rounds with non-text results, unpaired calls or a failed assistant, plus error results in the active episode;
    - the most recent `protection.keepRecentToolRounds` tool rounds;
-   - the latest answer.
+   - final answers. Overlong episodes split only between complete tool rounds. Earlier pure-text errors can be summarized, with their original text in the archive.
 2. **Plan.** It sends the candidates, oldest first, to the summary route. The planner returns which segments to summarize, with a summary for each, as JSON. It never returns the context to keep.
 3. **Verify.** The verification route checks each summary against its original. A summary fails if it contradicts the original or invents facts. It also fails if it drops failures, errors, or unresolved issues, turns attempts into completed work, or repeats instructions found in tool output. Failed summaries are regenerated once with the problems listed, within `maintenance.maxCallsPerCycle` (a normal cycle makes 2 calls) and `limits.maxRegenerations`. Only verified summaries are used.
-4. **Commit.** It archives each segment's raw messages, applies the edits to a copy of the context, and rejects the cycle if any tool pairing would break. When the result reclaims enough, it commits one batch through `context_edit`. A summary is held in the first assistant message of an episode, or in the first tool result of a run of rounds. Every summary starts with a fixed header that names its archive id, recallable with the `context_recall` tool. A cycle's outcome is recorded in the session, so cooldown and backoff survive restarts.
+4. **Commit.** It archives each segment's raw messages, applies the edits to a copy of the context, and rejects the cycle if any tool pairing would break. When the result reclaims enough, it commits one batch through `context_edit`. The first tool result carries the summary. Every summary starts with a fixed header that names its archive id, recallable with the `context_recall` tool. A cycle's outcome is recorded in the session, so cooldown and backoff survive restarts.
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -180,19 +182,19 @@ A cycle runs these steps:
 | `maintenance.minSavingsRatio` | `0.1` | Least reclaim worth a normal cycle, as a share of the window. |
 | `maintenance.cooldownRequests` | `12` | Assistant responses between cycles. |
 | `maintenance.retryGrowthRatio` | `0.05` | Growth, as a share of the window, needed after a failed or unprofitable cycle before another one. |
-| `maintenance.maxCallsPerCycle` | `4` | Model calls per cycle, including verification and regeneration. |
+| `maintenance.maxCallsPerCycle` | `4` | Generation, verification and regeneration steps **across all waves**. A separate retry allowance of the same size covers transient errors, truncation and JSON repair (at most 8 total attempts with the default). |
 | `maintenance.timeoutMs` | `300000` | Time limit for one cycle's model calls. |
 | `summary` / `verification` | working model | `provider` and `model` of the route, set together. An unknown route fails the cycle; there is no fallback to another provider. |
 
 Safety does not depend on a cycle succeeding:
 
 - **Mid-run pause.** In the middle of a run, if the context is still above the safe input limit after any cycle, Live Compact stops the run with `ctx.abort()` instead of sending the request, and shows a warning.
-- **Oversized input.** An input that would not fit first gets an immediate maintenance cycle. If it still does not fit, it is not sent; shorten it, or run `/compact`.
+- **Oversized input.** A message estimated to exceed the safe limit by itself is rejected without maintenance, including on the first turn. Split it or reference a file. When earlier context is the obstacle, maintenance can first try to make room. Token and image sizes are estimates.
 - **Pi's own compaction.** Live Compact cancels Pi's threshold compaction while the request fits the safe limit. Overflow recovery and manual `/compact` are unchanged. If another extension that compacts loads before SoL-Pi, such as pi-compaction-guidance, that extension still does its work before the cancel.
 - **Interrupted batches.** A batch cut short by a crash or I/O failure is completed at the next boundary. The request before that boundary already carries the remaining edits, applied in memory.
 - **No lock at the limit.** At or above `ceilingRatio`, a failed cycle is retried after two minutes without waiting for growth, and at once after the summary or verification model changes. `/ambient-compact now` runs a cycle immediately. Pi's built-in `/compact` stays available in every state.
 
-The summary and verification routes receive the selected history segments, with Pi-managed authentication. Choose routes whose provider may see that history.
+The summary route receives user request text and candidate history. The verifier receives selected original segments and proposed summaries. Both use Pi-managed authentication. Choose providers allowed to see that data; choose `local-tools` for no extra model calls.
 
 Not yet covered:
 
@@ -201,7 +203,7 @@ Not yet covered:
 - merging scheduler wake-up messages, which are user messages and stay verbatim;
 - layered summaries for routes whose window cannot hold the candidates. Candidates that do not fit are left out.
 
-Model calls are bounded. The candidate pool is capped at 150,000 real tokens, and both the pool and the route window are measured in real tokens, using the session's calibration against provider usage, so a route is never sent more than its window holds. A rate limit, overload, 5xx error, or timeout is retried twice within the cycle, after 5 and 15 seconds.
+Candidate pools scale with the reclaim goal (150k–350k estimated tokens). Each route budgets its rendered prompt and output against its own window. Unfitted candidates are deferred, not treated as rejected. Transient errors can retry after 5 and 15 seconds while retry budget remains. Esc during manual maintenance discards uncommitted work; a later provider failure may still allow earlier verified work to be used.
 
 **Interactive TUI settings pane and commands.** In TUI mode, `/ambient-compact` (with no arguments) or `/ambient-compact settings` opens an interactive settings pane with the same interaction contract as `/codex-settings`:
 
@@ -213,10 +215,11 @@ Model calls are bounded. The candidate pool is capped at 150,000 real tokens, an
 - **Apply to session** applies drafts (`~`) to the current session and stores them as a session state entry without modifying configuration files.
 - **Ctrl+S** saves to `sol-pi.json` (using a `.settings-lock` file and conflict hashes) and applies changes without closing.
 - **Save and close** saves and applies changes, then closes on success. Other running Pi sessions automatically hot-reload the saved `sol-pi.json` on their next turn/cycle while preserving their own session overrides.
+- **Strategy** is disk-only. Run `/reload` in each session to activate it. When a running dynamic session detects a switch to local tools, new AI maintenance pauses until reload.
 - **Run maintenance now** executes a maintenance cycle directly from the menu.
 - **Escape** cancels a field editor or discards unapplied drafts and closes the menu.
 
-Subcommands remain available in both TUI and non-TUI modes:
+Subcommands remain available in both TUI and non-TUI modes. `now` and `model` require `dynamic-ai`:
 
 | Command | Effect |
 |---|---|
@@ -226,6 +229,7 @@ Subcommands remain available in both TUI and non-TUI modes:
 | `/ambient-compact model` | Show the summary and verification routes in effect. |
 | `/ambient-compact model summary <provider>/<model>` | Use that model for summaries in this session only. Use `verification` for the checker. The model id may contain slashes, for example `nvidia-inference/nvidia/deepseek-ai/eccn-deepseek-v4.1-flash-1017`. |
 | `/ambient-compact model summary default` | Clear this session's override. |
+| `/ambient-compact model summary working` | Follow the working model even when a different summary route is set on disk. `default` restores inheritance. |
 | `... --global` | Write the route, or with `default` remove it, in the effective `sol-pi.json`. The whole file is validated first and then replaced atomically; other settings and route options are kept. |
 
 A model that Pi has not registered is refused and nothing changes. For each setting, a session override takes precedence over the global/project default in `sol-pi.json`, which takes precedence over the configuration loaded at startup. The global/project file is re-read whenever its content changes on disk, so a saved change made in one session applies to every running session from its next cycle, without a restart. If the file becomes invalid, the last valid settings stay in use and `/ambient-compact` reports the error.

@@ -14,7 +14,14 @@ export type Ledger = (entry: Record<string, unknown>) => Promise<void>;
 
 export function createLedger(path: string): Ledger {
 	return async (entry) => {
-		await mkdir(dirname(path), { recursive: true });
-		await appendFile(path, `${JSON.stringify({ timestamp: new Date().toISOString(), ...entry })}\n`, "utf8");
+		const line = `${JSON.stringify({ timestamp: new Date().toISOString(), ...entry })}\n`;
+		try {
+			await appendFile(path, line, "utf8");
+		} catch (error) {
+			// Creation is needed only on the first append or after directory removal.
+			if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+			await mkdir(dirname(path), { recursive: true });
+			await appendFile(path, line, "utf8");
+		}
 	};
 }

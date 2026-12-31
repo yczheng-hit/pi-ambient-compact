@@ -29,7 +29,7 @@ import {
 	type WriteToolOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { resolveToolPath } from "./file-queue.ts";
+import { resolveEditPath, resolveToolPath } from "./file-queue.ts";
 import { isNestedToolCallId, renderSolPiTool, showSolPiSavings } from "../../tui.ts";
 import { createThenRunSchema, runFusedMutation, type ThenRunInput, type ThenRunStatus } from "./then-run.ts";
 
@@ -201,7 +201,7 @@ export function createActionFusionExtension(options: ActionFusionOptions = {}): 
 				const { then_run, ...editInput } = input as typeof input & { then_run?: ThenRunInput };
 				const { result, status } = await runFusedMutation({
 					toolCallId,
-					absolutePath: resolveToolPath(ctx.cwd, input.path),
+					absolutePath: await resolveEditPath(ctx.cwd, input.path),
 					thenRun: then_run,
 					bashOptions: options.bashOptions,
 					signal,

@@ -49,7 +49,7 @@ const createCodemodeExtension = (piCodingAgent as unknown as Record<string, unkn
 	| undefined;
 
 type CodemodeMode = "on" | "only";
-type DeclaredTool = { name: string; description?: string; parameters?: { properties?: Record<string, unknown> } };
+type DeclaredTool = { name: string; parameters?: { properties?: Record<string, unknown> } };
 type WireMessage = {
 	role: string;
 	toolCallId?: string;
@@ -109,17 +109,18 @@ function declaredTools(context: { messages?: readonly unknown[]; tools?: readonl
 	return [...declared.values()];
 }
 
-function codemodeSection(description: string, name: string): string | undefined {
-	const start = description.indexOf(`### \`${name}\``);
-	if (start < 0) return undefined;
-	const end = description.indexOf("### `", start + 5);
-	return description.slice(start, end < 0 ? undefined : end);
-}
-
 const BIG_SCRIPT = `text(${JSON.stringify(`codemode big observation\n`)} + ${JSON.stringify(`${BIG_LINE}\n`)}.repeat(${BIG_LINES}) + "big tail line");`;
 
 const FUSION_SCRIPT = `
-const out = { names: Object.keys(tools).sort() };
+const out = { names: Object.keys(tools).sort(), signatures: [], thenRun: [] };
+// Older Pi exposes describeTool instead. A miss in api() searches and echoes the query,
+// so check the actual signature, not just whether the response mentions the name.
+for (const name of ["bash", "edit", "obs_recall", "write", "update_plan", "codemode"]) {
+  const declaration = typeof api === "function" ? await api(name) : await describeTool(name);
+  if (!declaration?.includes(name + "(")) continue;
+  out.signatures.push(name);
+  if (/\\bthen_run\\?\\s*:/u.test(declaration)) out.thenRun.push(name);
+}
 out.ok = await tools.write({ path: "ok.txt", content: "ok v1\\n", then_run: { command: "cat ok.txt" } });
 try {
   const value = await tools.write({ path: "fail.txt", content: "fail v2\\n", then_run: { command: "echo fused-failure-output; exit 7" } });
@@ -470,31 +471,30 @@ describe.skipIf(createCodemodeExtension === undefined)("SoL-Pi with Pi codemode 
 			// 2. Declarations.
 			const first = run.requests[0]!.tools;
 			const declared = (name: string) => first.find((tool) => tool.name === name);
-			const codemodeDescription = declared("codemode")?.description ?? "";
+			expect(declared("codemode")).toBeDefined();
 			expect(declared("update_plan")).toBeDefined();
-			expect(declared("update_plan")?.description).not.toMatch(/tools\.update_plan/u);
-			expect(codemodeSection(codemodeDescription, "update_plan")).toBeUndefined();
 			if (mode === "on") {
 				for (const name of ["edit", "write"]) {
 					expect(Object.keys(declared(name)?.parameters?.properties ?? {})).toContain("then_run");
-					expect(declared(name)?.description).toContain(`tools.${name}(`);
 				}
-				expect(declared("obs_recall")?.description).toContain("tools.obs_recall(");
+				expect(declared("obs_recall")).toBeDefined();
 			} else {
 				expect(first.map((tool) => tool.name).sort()).toEqual(["codemode", "update_plan"]);
-				expect(codemodeSection(codemodeDescription, "write")).toMatch(/then_run/u);
-				expect(codemodeSection(codemodeDescription, "edit")).toMatch(/then_run/u);
-				expect(codemodeSection(codemodeDescription, "obs_recall")).toBeDefined();
 			}
 
 			// 3. Action Fusion inside a script.
 			const fusion = scriptPayload(resultIn(request(run, "reducer"), "fusion-1")) as {
 				names: string[];
+				signatures: string[];
+				thenRun: string[];
 				updatePlan: string;
 				ok: unknown;
 				failed: { resolved?: string; rejected?: string };
 			};
-			expect(fusion.names).toEqual(expect.arrayContaining(["bash", "edit", "obs_recall", "write"]));
+			const scriptTools = ["bash", "edit", "obs_recall", "write"];
+			expect(fusion.names).toEqual(expect.arrayContaining(scriptTools));
+			expect(fusion.signatures).toEqual(scriptTools);
+			expect(fusion.thenRun).toEqual(["edit", "write"]);
 			expect(fusion.names).not.toContain("update_plan");
 			expect(fusion.names).not.toContain("codemode");
 			expect(fusion.updatePlan).toMatch(/^unavailable: .*update_plan does not exist/u);

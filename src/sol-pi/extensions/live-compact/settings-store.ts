@@ -11,22 +11,29 @@
  * object while exposing a flat `SettingValues` record to the TUI menu. Saving
  * acquires a `.settings-lock` file, verifies that edited fields did not change
  * on disk since the baseline was observed, validates the resulting `sol-pi.json`
- * with `parseLiveCompactConfig` and `checkLiveCompactCombination`, and writes
- * atomically via a synced temporary file and rename.
+ * with `parseSolPiConfig`, and writes atomically via a synced temporary file and rename.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { parseSolPiConfig } from "../../config.ts";
 import {
-	checkLiveCompactCombination,
 	DEFAULT_LIVE_COMPACT_CONFIG,
 	type LiveCompactCallConfig,
 	type LiveCompactConfig,
 	parseLiveCompactConfig,
 } from "../../live-compact-config.mjs";
+import {
+	describeRoute,
+	LIVE_COMPACT_SESSION_SETTINGS_TYPE,
+	readSessionLayer,
+	resolveRoutes,
+	ROUTE_KINDS,
+	ROUTES_ENTRY,
+	RouteStore,
+} from "./routes.ts";
 
 export type SettingValue = string | number | boolean | null;
 export type SettingValues = Record<string, SettingValue>;
@@ -75,7 +82,7 @@ export type SettingsField = {
 	format?: (value: SettingValue) => string;
 };
 
-export const LIVE_COMPACT_SESSION_SETTINGS_TYPE = "sol-pi:live-compact-settings-v1";
+export { LIVE_COMPACT_SESSION_SETTINGS_TYPE };
 
 function isDocument(value: unknown): value is Document {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -192,13 +199,10 @@ function setNestedField(lc: Document, groupKey: string, fieldKey: string, value:
 
 /** Apply flat `SettingChanges` onto a raw `sol-pi.json` document without losing other keys. */
 export function applyFlatChangesToDocument(raw: Document, changes: SettingChanges): Document {
-	const next: Document = {
-		version: raw.version ?? 1,
-		...(Object.hasOwn(raw, "observationPack") ? {} : { observationPack: true }),
-		...raw,
-	};
-	const lc: Document = isDocument(raw.liveCompact) ? { ...raw.liveCompact } : { enabled: true };
-	if (lc.enabled === undefined) lc.enabled = true;
+	// Only bootstrap a missing file. Omitted switches in an existing document mean disabled.
+	const creating = Object.keys(raw).length === 0;
+	const next: Document = creating ? { version: 1, observationPack: true } : { ...raw };
+	const lc: Document = isDocument(raw.liveCompact) ? { ...raw.liveCompact } : creating ? { enabled: true } : {};
 
 	for (const [id, value] of Object.entries(changes)) {
 		switch (id) {
@@ -256,7 +260,7 @@ export function applyFlatChangesToDocument(raw: Document, changes: SettingChange
 				break;
 		}
 	}
-	if (isDocument(lc.thresholds) && !Object.hasOwn(changes, "ceilingPercent")) {
+	if (isDocument(lc.thresholds) && Object.hasOwn(changes, "startPercent") && !Object.hasOwn(changes, "ceilingPercent")) {
 		// Clean up any legacy `ceilingRatio` (urgent) when saving two-threshold (target + trigger) settings;
 		// `parseLiveCompactConfig` automatically derives the internal emergency ceiling above `startRatio`.
 		setNestedField(lc, "thresholds", "ceilingRatio", undefined);
@@ -308,7 +312,10 @@ export function sessionBaseline(snapshot: SettingsSnapshot, session: SettingsSes
 	return {
 		...snapshot,
 		file: baseline.file,
-		observed: Object.fromEntries(Object.keys(session.changes).map((id) => [id, observedSetting(baseline, id)])),
+		observed: Object.fromEntries(Object.keys(session.changes).map((id) => [
+			id,
+			baseline.observed?.[id] ?? observedSetting(baseline.observed ? snapshot : baseline, id),
+		])),
 	};
 }
 
@@ -333,12 +340,6 @@ async function read(file: string): Promise<FileState> {
 	}
 }
 
-function resolveDocToValues(raw: Document, fallback: LiveCompactConfig): SettingValues {
-	if (!isDocument(raw.liveCompact)) return configToSettingValues(fallback);
-	const parsed = parseLiveCompactConfig({ enabled: true, ...raw.liveCompact });
-	return configToSettingValues(parsed);
-}
-
 export class SettingsStore {
 	readonly globalFile: string;
 	readonly projectFile: string | undefined;
@@ -352,32 +353,19 @@ export class SettingsStore {
 	}
 
 	/** In SoL-Pi, a project file replaces the global file when present. */
-	private resolveRaw(globalRaw: Document, projectRaw: Document, hasProject: boolean): SettingValues {
-		const effectiveRaw = hasProject ? projectRaw : globalRaw;
-		if (Object.keys(effectiveRaw).length === 0) return configToSettingValues(this.startup);
-		return resolveDocToValues(effectiveRaw, this.startup);
-	}
-
 	async load(): Promise<SettingsSnapshot> {
 		const global = await read(this.globalFile);
 		const project = this.projectFile ? await read(this.projectFile) : { text: undefined, data: {}, raw: {} };
 		const isProject = this.projectFile !== undefined && project.text !== undefined;
-		const values = this.resolveRaw(global.raw, project.raw, isProject);
-		// When editing a project file, inherited values come from the global file; when editing global, from defaults.
-		const defaultConfig = parseLiveCompactConfig({
-			enabled: true,
-			strategy: values.strategy === "dynamic-ai" ? "dynamic-ai" : "local-tools",
-		});
-		const inherited = isProject && global.text !== undefined
-			? resolveDocToValues(global.raw, defaultConfig)
-			: configToSettingValues(defaultConfig);
+		const effective = isProject ? project : global;
+		const values = configToSettingValues(effective.text === undefined ? this.startup : parseSolPiConfig(effective.raw).liveCompact);
+		// Resetting a project field uses schema defaults, never the shadowed global file.
+		const inherited = configToSettingValues(DEFAULT_LIVE_COMPACT_CONFIG);
 		const sources: Record<string, string> = {};
 		for (const id of Object.keys(values)) {
-			sources[id] = Object.hasOwn(project.data, id)
-				? "project"
-				: Object.hasOwn(global.data, id)
-					? "global"
-					: "default";
+			sources[id] = Object.hasOwn(effective.data, id)
+				? isProject ? "project" : "global"
+				: "default";
 		}
 		return {
 			file: isProject && this.projectFile ? this.projectFile : this.globalFile,
@@ -431,12 +419,7 @@ export class SettingsStore {
 			const isProject = current.file !== this.globalFile;
 			const target = isProject ? current.project : current.global;
 			const nextRaw = applyFlatChangesToDocument(target.raw, changes);
-			const parsed = parseLiveCompactConfig(nextRaw.liveCompact);
-			checkLiveCompactCombination(parsed, {
-				observationPack: nextRaw.observationPack === true,
-				evidencePreservingReducer: nextRaw.evidencePreservingReducer === true,
-			});
-			const values = configToSettingValues(parsed);
+			const values = configToSettingValues(parseSolPiConfig(nextRaw).liveCompact);
 			guard(values);
 			signal.throwIfAborted();
 			const mode = await stat(current.file).then(
@@ -478,13 +461,7 @@ export class SettingsStore {
 					...Object.fromEntries(
 						keys.map((id) => [
 							id,
-							changes[id] === undefined
-								? isProject && Object.hasOwn(current.global.data, id)
-									? "global"
-									: "default"
-								: isProject
-									? "project"
-									: "global",
+							Object.hasOwn(savedData, id) ? (isProject ? "project" : "global") : "default",
 						]),
 					),
 				},
@@ -500,7 +477,8 @@ export class SettingsStore {
 }
 
 export type SettingsSessionContext = {
-	sessionManager: Pick<ExtensionContext["sessionManager"], "getSessionId" | "getEntries" | "getBranch">;
+	sessionManager: Pick<ExtensionContext["sessionManager"], "getSessionId" | "getEntries" | "getBranch"> &
+		Partial<Pick<ExtensionContext["sessionManager"], "getLeafId" | "getEntry">>;
 };
 
 function valid(field: SettingsField, value: unknown): value is SettingValue {
@@ -521,68 +499,55 @@ function valid(field: SettingsField, value: unknown): value is SettingValue {
 export function readSessionSettings(
 	ctx: SettingsSessionContext,
 	fields: SettingsField[],
-): { values: SettingValues; session: SettingsSessionState } {
-	const entries = typeof ctx.sessionManager.getEntries === "function"
-		? ctx.sessionManager.getEntries()
-		: ctx.sessionManager.getBranch();
-	const currentSessionId = typeof ctx.sessionManager.getSessionId === "function"
-		? ctx.sessionManager.getSessionId()
-		: "default";
-	for (let index = entries.length - 1; index >= 0; index -= 1) {
-		const entry = entries[index];
-		if (entry?.type !== "custom" || entry.customType !== LIVE_COMPACT_SESSION_SETTINGS_TYPE) continue;
-		const data: unknown = entry.data;
-		if (isDocument(data) && typeof data.sessionId === "string" && data.sessionId !== currentSessionId) {
-			continue;
-		}
-		if (
-			!isDocument(data) ||
-			data.sessionId !== currentSessionId ||
-			data.version !== 1 ||
-			!isDocument(data.values) ||
-			!isDocument(data.changes) ||
-			!isDocument(data.observed)
-		) {
-			continue;
-		}
-		const values: SettingValues = {};
-		const session: SettingsSessionState = { changes: {} };
-		for (const [id, value] of Object.entries(data.values)) {
-			const field = fields.find((candidate) => candidate.id === id);
-			if (field && valid(field, value)) values[id] = value;
-		}
-		const observed: Record<string, [string, string]> = {};
+) {
+	return decodeSessionSettings(currentSessionLayer(ctx), fields);
+}
+
+function currentSessionLayer({ sessionManager: manager }: SettingsSessionContext) {
+	return readSessionLayer(manager.getEntries?.() ?? manager.getBranch(), manager.getSessionId?.() ?? "default");
+}
+
+type SessionLayer = ReturnType<typeof readSessionLayer>;
+
+function decodeSessionSettings({ routes, settings: data }: SessionLayer, fields: SettingsField[]) {
+	const values: SettingValues = {};
+	const session: SettingsSessionState = { changes: {} };
+	const observed: Record<string, [string, string]> = {};
+	if (data && isDocument(data.values) && isDocument(data.changes) && isDocument(data.observed)) {
 		for (const [id, change] of Object.entries(data.changes)) {
-			if (!Array.isArray(change) || change.length > 1) continue;
-			const field = fields.find((candidate) => candidate.id === id);
-			if (!field || !Object.hasOwn(values, id)) continue;
-			const value: unknown = change[0];
-			let next: SettingValue | undefined;
-			if (change.length !== 0) {
-				if (!valid(field, value)) continue;
-				next = value;
-			}
+			// Strategy is fixed when registering the extension, even for older snapshots.
+			if (id === "strategy" || !Array.isArray(change) || change.length > 1) continue;
 			const hashes = data.observed[id];
 			if (!Array.isArray(hashes) || hashes.length !== 2) continue;
 			const [globalHash, projectHash] = hashes;
 			if (typeof globalHash !== "string" || typeof projectHash !== "string") continue;
-			session.changes[id] = next;
 			observed[id] = [globalHash, projectHash];
+			if (id === "summaryRoute" || id === "verificationRoute") continue;
+			const field = fields.find((candidate) => candidate.id === id);
+			const value: unknown = change.length ? change[0] : data.values[id];
+			if (!field || !valid(field, value)) continue;
+			values[id] = value;
+			session.changes[id] = change.length ? value : undefined;
 		}
-		if (Object.keys(session.changes).length > 0 && typeof data.file === "string") {
-			session.baseline = {
-				file: data.file,
-				observed,
-				values: {},
-				inherited: {},
-				sources: {},
-				global: { text: undefined, data: {}, raw: {} },
-				project: { text: undefined, data: {}, raw: {} },
-			};
-		}
-		return { values, session };
 	}
-	return { values: {}, session: { changes: {} } };
+	for (const kind of ROUTE_KINDS) {
+		const route = routes[kind];
+		if (route === undefined || route === "inherit") continue;
+		const id = `${kind}Route`;
+		values[id] = session.changes[id] = route === null ? null : describeRoute(route);
+	}
+	if (typeof data?.file === "string" && Object.keys(session.changes).some((id) => Object.hasOwn(observed, id))) {
+		session.baseline = {
+			file: data.file,
+			observed,
+			values: {},
+			inherited: {},
+			sources: {},
+			global: { text: undefined, data: {}, raw: {} },
+			project: { text: undefined, data: {}, raw: {} },
+		};
+	}
+	return { values, session, routes };
 }
 
 export function sessionSettingsEntry(
@@ -590,11 +555,11 @@ export function sessionSettingsEntry(
 	values: SettingValues,
 	session: SettingsSessionState,
 ) {
-	const changes = Object.entries(session.changes);
+	const changes = Object.entries(session.changes).filter(([id]) => id !== "strategy");
 	return {
 		version: 1,
 		sessionId,
-		values: { ...values },
+		values: Object.fromEntries(changes.map(([id]) => [id, values[id]])),
 		changes: Object.fromEntries(changes.map(([id, value]) => [id, value === undefined ? [] : [value]])),
 		file: session.baseline?.file,
 		observed: Object.fromEntries(
@@ -606,83 +571,86 @@ export function sessionSettingsEntry(
 	};
 }
 
-/**
- * Dynamic runtime configuration resolver: re-reads `sol-pi.json` when its mtime changes so
- * other running sessions pick up saved global/project changes, then overlays this session's
- * applied settings (and any `/live-compact model` route overrides) on top.
- */
+/** One disk snapshot and one session layer feed the planner, command status and settings pane. */
 export class LiveCompactConfigResolver {
-	private readonly baselineTexts = new Map<string, string>();
-	private cache: { path: string; text: string; config?: LiveCompactConfig; error?: string } | undefined;
-	private lastGood: LiveCompactConfig;
+	private readonly store: RouteStore;
+	private readonly startup: LiveCompactConfig;
+	private sessionCache?: {
+		manager: SettingsSessionContext["sessionManager"];
+		sessionId: string;
+		leaf: string | null;
+		layer: SessionLayer;
+	};
 
 	constructor(startup: LiveCompactConfig, initialPath?: string) {
-		this.lastGood = startup;
+		this.startup = startup;
+		this.store = new RouteStore(startup);
 		if (initialPath) this.prime(initialPath);
 	}
 
-	/** Record the current on-disk text of `path` so only later changes replace the startup config. */
 	prime(path: string | undefined): void {
-		if (!path || this.baselineTexts.has(path)) return;
-		try {
-			this.baselineTexts.set(path, existsSync(path) ? readFileSync(path, "utf8") : "");
-		} catch {
-			this.baselineTexts.set(path, "");
-		}
+		// A tree navigation can return to the same leaf after edits on another branch.
+		this.sessionCache = undefined;
+		this.store.global(path);
 	}
 
-	readDisk(path: string | undefined): { config: LiveCompactConfig; error?: string } {
-		if (!path || !existsSync(path)) return { config: this.lastGood };
-		let text: string;
-		try {
-			text = readFileSync(path, "utf8");
-		} catch {
-			return { config: this.lastGood };
+	readDisk(path: string | undefined) {
+		const disk = this.store.global(path);
+		return { config: disk.config ?? this.startup, error: disk.error, hasGlobal: !!disk.config };
+	}
+
+	/** getEntries copies the entire session. Reuse the last layer only for proven appends. */
+	private sessionLayer(ctx: SettingsSessionContext): SessionLayer {
+		const manager = ctx.sessionManager;
+		const leaf = manager.getLeafId?.();
+		if (leaf === undefined || !manager.getEntry) {
+			this.sessionCache = undefined;
+			return currentSessionLayer(ctx);
 		}
-		if (!this.baselineTexts.has(path)) {
-			this.baselineTexts.set(path, text);
-			return { config: this.lastGood };
-		}
-		if (this.baselineTexts.get(path) === text && !this.cache) {
-			return { config: this.lastGood };
-		}
-		if (!this.cache || this.cache.path !== path || this.cache.text !== text) {
-			try {
-				const raw = JSON.parse(text) as { liveCompact?: unknown };
-				const config = parseLiveCompactConfig(
-					isDocument(raw.liveCompact) ? { enabled: true, ...raw.liveCompact } : { enabled: true },
-				);
-				this.cache = { path, text, config };
-				this.lastGood = config;
-			} catch (error) {
-				this.cache = { path, text, error: error instanceof Error ? error.message : String(error) };
+		const sessionId = manager.getSessionId?.() ?? "default";
+		const cached = this.sessionCache;
+		if (cached?.manager === manager && cached.sessionId === sessionId) {
+			let cursor = leaf;
+			// Bound the walk for branch changes, large imports or malformed parent links.
+			for (let steps = 0; steps < 128; steps += 1) {
+				if (cursor === cached.leaf) {
+					cached.leaf = leaf;
+					return cached.layer;
+				}
+				if (cursor === null) break;
+				const entry = manager.getEntry(cursor);
+				if (!entry) break;
+				if (entry.type === "custom" && (entry.customType === ROUTES_ENTRY || entry.customType === LIVE_COMPACT_SESSION_SETTINGS_TYPE)) {
+					break;
+				}
+				cursor = entry.parentId;
 			}
 		}
-		return {
-			config: this.cache.config ?? this.lastGood,
-			...(this.cache.error ? { error: this.cache.error } : {}),
-		};
+		const layer = currentSessionLayer(ctx);
+		this.sessionCache = { manager, sessionId, leaf, layer };
+		return layer;
 	}
 
-	resolve(
-		ctx: SettingsSessionContext,
-		configPath: string | undefined,
-		fields: SettingsField[],
-	): { config: LiveCompactConfig; session: SettingsSessionState; diskError?: string } {
+	resolve(ctx: SettingsSessionContext, configPath: string | undefined, fields: SettingsField[]) {
 		const disk = this.readDisk(configPath);
-		const saved = readSessionSettings(ctx, fields);
-		if (Object.keys(saved.session.changes).length === 0) {
-			return { config: disk.config, session: saved.session, ...(disk.error ? { diskError: disk.error } : {}) };
-		}
-		try {
-			const mergedValues: SettingValues = { ...configToSettingValues(disk.config) };
-			for (const [id, change] of Object.entries(saved.session.changes)) {
-				mergedValues[id] = change !== undefined ? change : (saved.values[id] ?? mergedValues[id] ?? null);
+		const saved = decodeSessionSettings(this.sessionLayer(ctx), fields);
+		const running = this.startup.strategy;
+		const pendingStrategy = disk.config.strategy !== running ? disk.config.strategy : undefined;
+		let config = pendingStrategy ? { ...disk.config, strategy: running } : disk.config;
+		// Apply only explicit changes: round-tripping the entire menu would replace
+		// independent per-call timeouts and unrelated, higher precision settings.
+		const { summaryRoute: _summary, verificationRoute: _verification, ...changes } = saved.values;
+		if (Object.keys(changes).length) {
+			try {
+				config = settingValuesToConfig(changes, config);
+			} catch {
+				// A disk edit may invalidate a session threshold pair. Still honor the routes.
 			}
-			const config = settingValuesToConfig(mergedValues, disk.config);
-			return { config, session: saved.session, ...(disk.error ? { diskError: disk.error } : {}) };
-		} catch {
-			return { config: disk.config, session: saved.session, ...(disk.error ? { diskError: disk.error } : {}) };
 		}
+		const routes = resolveRoutes(config, saved.routes, disk.hasGlobal, disk.error);
+		if (routes.summary.call !== config.summary || routes.verification.call !== config.verification) {
+			config = { ...config, summary: routes.summary.call, verification: routes.verification.call };
+		}
+		return { config, session: saved.session, routes, pendingStrategy, diskError: disk.error };
 	}
 }

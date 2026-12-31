@@ -7,7 +7,7 @@ Installation and configuration are complete only when Pi remains unmodified, the
 ## Rules
 
 - Do not modify, patch, fork, or vendor upstream Pi. SoL-Pi must load as a standalone extension through Pi's public package interface.
-- Use Node.js 22.19 or newer and a tested Pi release: `@earendil-works/pi-coding-agent@1.5.2` (latest tested, the default), `@earendil-works/pi-coding-agent@1.3.0` (tested), or `@earendil-works/pi-coding-agent@0.84.2` (supported floor). `@earendil-works/pi-coding-agent@1.0.4` is also tested, but do not install it or any other Pi 1.0.x or 1.1.0 release fresh: those releases do not pin their internal packages, so a fresh install now pairs them with newer ones and Pi fails to start. Treat any other Pi version as a compatibility change: `scripts/check-pi-compat.mjs --strict` rejects it, so use it only on explicit user direction and after the full suite passes against it.
+- Use Node.js 22.19 or newer and a tested Pi release: `@earendil-works/pi-coding-agent@1.11.0` (latest tested, the default), `@earendil-works/pi-coding-agent@1.5.2` (tested), `@earendil-works/pi-coding-agent@1.3.0` (tested), or `@earendil-works/pi-coding-agent@0.84.2` (supported floor). `@earendil-works/pi-coding-agent@1.0.4` is also tested, but do not install it or any other Pi 1.0.x or 1.1.0 release fresh: those releases do not pin their internal packages, so a fresh install now pairs them with newer ones and Pi fails to start. Treat any other Pi version as a compatibility change: `scripts/check-pi-compat.mjs --strict` rejects it, so use it only on explicit user direction and after the full suite passes against it.
 - Do not clean, reset, switch, or overwrite unrelated repository changes.
 - Do not print, log, commit, upload, or include any secret in a command line. Check only whether a credential is present.
 - Keep SoL-Pi settings in `sol-pi.json`. The Evidence-Preserving Reducer provider/model route is a SoL-Pi setting; provider URLs, credentials, the main agent model, and shell behavior remain Pi settings.
@@ -47,7 +47,7 @@ node scripts/check-pi-compat.mjs --strict
 npx vitest run tests/all-mechanisms.test.ts
 ```
 
-`npm run check` covers type checking, the complete test suite, and package inspection. These checks run against the checkout's development dependency, Pi 1.5.2. `tests/all-mechanisms.test.ts` confirms that one all-enabled configuration registers all four mechanisms against Pi's public extension API. The tests run without a model provider.
+`npm run check` covers type checking, the complete test suite, and package inspection. These checks run against the checkout's development dependency, Pi 1.11.0. `tests/all-mechanisms.test.ts` confirms that one all-enabled configuration registers all four mechanisms against Pi's public extension API. The tests run without a model provider.
 
 Stop if any command fails. Do not hide a failure with `|| true` or replace `npm ci` with an unlocked install.
 
@@ -59,10 +59,10 @@ test -f src/sol-pi/extensions/live-compact/index.ts
 
 ## Phase 2: install Pi and SoL-Pi
 
-Install the tested Pi release without changing its source. Use `1.5.2` unless the user asked for `1.3.0` or `0.84.2`. Pi 1.3.0 pins `undici` 8.10.2, which has a high-severity advisory; prefer 1.5.2:
+Install the tested Pi release without changing its source. Use `1.11.0` for a new installation unless the user requested another supported release. Pi 1.3.0 pins `undici` 8.10.2, which has a high-severity advisory; prefer 1.11.0:
 
 ```bash
-npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.5.2
+npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.11.0
 pi --version
 ```
 
@@ -74,7 +74,7 @@ node scripts/check-pi-compat.mjs --strict --pi-root "$(npm root -g)/@earendil-wo
 
 Require exit status 0. The output must name the installed version; with `--strict`, an untested version fails.
 
-For the `live-compact` profile, Pi must be 0.87.0 or newer, and the tested version is 1.5.2. Older Pi lacks the `turn_end` boundary entries that Live Compact writes, so SoL-Pi leaves Live Compact unregistered and only shows a warning. If Pi is already installed at another version, report it; for example, Pi 1.5.0 passes the API checks but fails `--strict` as untested. Install 1.5.2 only with the user's agreement, then re-run the strict check.
+For the `live-compact` profile, Pi must be 0.87.0 or newer, and the tested version is 1.11.0. Older Pi lacks the `turn_end` boundary entries that Live Compact writes, so SoL-Pi leaves Live Compact unregistered and only shows a warning. If Pi is already installed at another version, report it; for example, Pi 1.5.0 passes the API checks but fails `--strict` as untested. Install 1.11.0 only with the user's agreement, then re-run the strict check.
 
 For a project-local registration, run this from `target_project` and substitute the resolved absolute `sol_pi_root`:
 
@@ -193,7 +193,7 @@ Require exit status 0 and `"live_compact_enabled": true` in the output. The chec
    printf '{"id":"commands","type":"get_commands"}\n' | pi --offline --approve --no-session --mode rpc
    ```
 
-   Require a response with `"id":"commands"` whose `data.commands` includes `ambient-compact` (and alias `live-compact`), and no extension error on stderr. If the command is missing, Pi is older than 0.87 or the configuration did not enable Live Compact.
+   Require a successful response with `"id":"commands"` whose `data.commands` contains exactly one `ambient-compact` command, no retired `live-compact` alias, and no extension error on stderr. If the command is missing, check the Pi version and effective Live Compact configuration.
 5. Confirm that upstream Pi was not patched and that the SoL-Pi checkout contains no vendored Pi monorepo source.
 
 ## Completion report

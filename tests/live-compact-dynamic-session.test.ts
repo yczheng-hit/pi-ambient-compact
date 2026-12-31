@@ -26,6 +26,7 @@ import { createAiPlanner } from "../src/sol-pi/extensions/live-compact/ai-planne
 import { contextArchivePath } from "../src/sol-pi/extensions/live-compact/archive.ts";
 import { batchDrafts, findIncompleteBatches, orderPrefixSafe } from "../src/sol-pi/extensions/live-compact/commit.ts";
 import { type CycleReport, createDynamicCompactExtension, DYNAMIC_STATE_ENTRY } from "../src/sol-pi/extensions/live-compact/dynamic.ts";
+import { createLiveCompactExtension } from "../src/sol-pi/extensions/live-compact/index.ts";
 import { deterministicPlanner, type Planner } from "../src/sol-pi/extensions/live-compact/planner.ts";
 import { indexSegments, segmentEdits, summaryCarrierText } from "../src/sol-pi/extensions/live-compact/segments.ts";
 import { validateToolPairing } from "../src/sol-pi/extensions/live-compact/validator.ts";
@@ -92,6 +93,7 @@ async function session(options: {
 	readonly configPath?: string;
 	readonly withUi?: boolean;
 	readonly backgroundCycles?: boolean;
+	readonly local?: boolean;
 	readonly contextWindow?: number;
 	readonly secondaryWindow?: number;
 }): Promise<Run> {
@@ -131,6 +133,10 @@ async function session(options: {
 		pi.on("session_before_compact", (event) => {
 			compactions.push(event.reason);
 		});
+		if (options.local) {
+			createLiveCompactExtension({ config: parseLiveCompactConfig({ enabled: true }) })(pi);
+			return;
+		}
 		createDynamicCompactExtension({
 			config: live,
 			planner,
@@ -300,6 +306,55 @@ describe("dynamic-ai maintenance cycles", () => {
 		}
 	});
 
+	it("backs off if a route cannot fit any candidate, without downgrading the evidence", async () => {
+		const run = await session({
+			planner: async (request) => ({
+				selections: [], usage: { calls: 0, inputTokens: 0, outputTokens: 0 }, notes: [],
+				notFittedIds: request.candidates.map((candidate) => candidate.id),
+			}),
+			live: { maintenance: { cooldownRequests: 0, retryGrowthRatio: 0.1 } },
+		});
+		try {
+			await run.prompt("task A", [...dumps("a", 4), fauxAssistantMessage("A done")]);
+			await run.prompt("task B", [...dumps("b", 4), fauxAssistantMessage("B done")]);
+			await run.prompt("task C", [...dumps("c", 6, 1), fauxAssistantMessage("C done")]);
+			expect(states(run)).toHaveLength(1);
+			expect(states(run)[0]).toMatchObject({ outcome: "failed" });
+			expect(states(run)[0]).not.toHaveProperty("skippedSegmentIds");
+			expect(run.reports.some((r) => r.reason === "backoff")).toBe(true);
+		} finally {
+			await run.dispose();
+		}
+	});
+
+	it("completes an active AI batch and recalls its source after reloading into local-tools", async () => {
+		const source = await session({});
+		try {
+			await source.prompt("task A", [...dumps("a", 4), fauxAssistantMessage("A done")]);
+			await source.prompt("task B", [...dumps("b", 3), fauxAssistantMessage("B done")]);
+			await source.prompt("/ambient-compact now", []);
+			const pending = findIncompleteBatches(source.sessionManager.getBranch());
+			expect(pending).toHaveLength(1);
+			const id = JSON.stringify(pending).match(/ctx_[a-f0-9]{24}/u)?.[0];
+			expect(id).toBeDefined();
+			const local = await session({ local: true, sessionManager: () => source.sessionManager });
+			try {
+				await local.prompt("recall", [
+					fauxAssistantMessage(fauxToolCall("context_recall", { id: id!, query: "a1 line 0000" }, { id: "lookup" }), { stopReason: "toolUse" }),
+					fauxAssistantMessage("ok"),
+				]);
+				expect(local.errors).toEqual([]);
+				expect(textOf(local.requests[0]!)).toContain("Live Compact history summary");
+				expect(textOf(local.requests[0]!)).not.toContain("a1 line 0001");
+				expect(findIncompleteBatches(local.sessionManager.getBranch())).toHaveLength(0);
+				expect(textOf(local.requests.at(-1)!)).toContain("matches=1");
+			} finally {
+				await local.dispose();
+			}
+		} finally {
+			await source.dispose();
+		}
+	});
 	it("recalls the originals of a summarized segment, also after the archive file is gone", async () => {
 		const run = await session({});
 		try {
@@ -317,6 +372,13 @@ describe("dynamic-ai maintenance cycles", () => {
 			const text = JSON.stringify(recalled);
 			expect(text).toContain(`[context_recall id=${id} offset=0`);
 			expect(text).toMatch(/[ab]1 line 0000/u);
+			await run.prompt("find evidence", [
+				fauxAssistantMessage(fauxToolCall("context_recall", { id: id!, query: "line 0098" }, { id: "recall-2" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("found"),
+			]);
+			const found = run.sessionManager.getBranch().find((entry) => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "recall-2");
+			expect(JSON.stringify(found)).toMatch(/offset=\d+\].*line 0098/u);
+			expect(JSON.stringify(found)).not.toContain("line 0000");
 		} finally {
 			await run.dispose();
 		}
@@ -324,6 +386,59 @@ describe("dynamic-ai maintenance cycles", () => {
 });
 
 describe("dynamic-ai safety", () => {
+	it.each(["x".repeat(90_000), "中文".repeat(12_000)])("rejects an oversized first paste without requesting maintenance or inference (%#)", async (paste) => {
+		const run = await session({ withUi: true });
+		try {
+			await run.prompt(paste, [fauxAssistantMessage("must not be requested")]);
+			expect(run.requests).toHaveLength(0);
+			expect(run.notices.at(-1)).toContain("It was not sent");
+			expect(run.reports).toHaveLength(0);
+			await run.prompt("short", [fauxAssistantMessage("ok")]);
+			expect(run.requests).toHaveLength(1);
+			expect(textOf(run.requests[0]!)).not.toContain(paste);
+		} finally {
+			await run.dispose();
+		}
+	});
+
+	it("distinguishes working from inherited routes and refuses misspelled flags without changing scope", async () => {
+		const run = await session({ withUi: true, summaryRoutes: true });
+		try {
+			await run.prompt("/ambient-compact model summary working", []);
+			await run.prompt("/ambient-compact model", []);
+			expect(run.notices.at(-1)).toMatch(/summary: working model .*\(session\)/u);
+			await run.prompt("/ambient-compact model summary default --gloabl", []);
+			expect(run.notices.at(-1)).toContain("Nothing changed");
+			await run.prompt("/ambient-compact model", []);
+			expect(run.notices.at(-1)).toMatch(/summary: working model .*\(session\)/u);
+			await run.prompt("/ambient-compact model summary default", []);
+			await run.prompt("/ambient-compact model", []);
+			expect(run.notices.at(-1)).toContain(`summary: dyn-${runs}-summary/dyn-${runs}-summary-model (startup)`);
+		} finally {
+			await run.dispose();
+		}
+	});
+
+	it("pauses AI when switching to local-tools on disk and reports the required reload", async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "sol-pi-switch-"));
+		const configPath = join(cwd, "sol-pi.json");
+		const save = (strategy: string) => writeFile(configPath, JSON.stringify({ version: 1, observationPack: true, liveCompact: { enabled: true, strategy } }));
+		await save("dynamic-ai");
+		const planner = vi.fn(deterministicPlanner());
+		const run = await session({ cwd, configPath, withUi: true, planner });
+		try {
+			await run.prompt("task", [...dumps("f", 5), fauxAssistantMessage("done")]);
+			await save("local-tools");
+			await run.prompt("/ambient-compact now", []);
+			expect(planner).not.toHaveBeenCalled();
+			expect(run.notices.at(-1)).toContain("/reload for local-tools");
+			await run.prompt("/ambient-compact status", []);
+			expect(run.notices.at(-1)).toContain("dynamic-ai paused");
+		} finally {
+			await run.dispose();
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
 	it("pauses a run instead of sending a request above the safe input limit", async () => {
 		const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
 		const run = await session({});
@@ -590,7 +705,7 @@ describe("dynamic-ai commands and recovery at the limit", () => {
 			expect(statusText).toContain("protected: recent rounds");
 			expect(statusText).toContain("summary: working model");
 			expect(statusText).toContain("session totals: 1 cycle(s) committed, 1 segment(s) summarized");
-			expect(run.statuses.at(-1)).toBe("Ambient Compact · target 50% · trigger 70%");
+			expect(run.statuses.at(-1)).toMatch(/^Ambient Compact · context ~\d+% · trigger 70%$/u);
 		} finally {
 			await run.dispose();
 		}

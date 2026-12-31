@@ -53,6 +53,7 @@ function resultText(result: AgentToolResult<unknown>): string {
 		.join("\n");
 }
 
+const MUTATION_APPLIED = "File mutation succeeded. Only the follow-up failed; no rollback was performed.";
 const THEN_RUN_SKIPPED_REASON = "The file mutation did not complete successfully; the command was not run.";
 
 function thenRunSkippedError(error: unknown): Error {
@@ -152,12 +153,12 @@ export async function runFusedMutation<TDetails>({
 			bashResult = await bash.execute(`${toolCallId}:then_run`, thenRun, signal, undefined, ctx);
 		} catch (error) {
 			const mutationOutput = resultText(mutationResult);
-			throw new Error([mutationOutput, THEN_RUN_FAILED, errorText(error)].filter(Boolean).join("\n\n"));
+			throw new Error([mutationOutput, MUTATION_APPLIED, THEN_RUN_FAILED, errorText(error)].filter(Boolean).join("\n\n"));
 		}
 		const output = resultText(bashResult);
 		if (isErrorResult(bashResult)) {
 			return {
-				result: appendThenRunText(mutationResult, output ? `${THEN_RUN_FAILED}\n${output}` : THEN_RUN_FAILED, true),
+				result: appendThenRunText(mutationResult, [MUTATION_APPLIED, THEN_RUN_FAILED, output].filter(Boolean).join("\n"), true),
 				status: "failed",
 			};
 		}

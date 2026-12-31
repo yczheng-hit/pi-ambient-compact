@@ -8,6 +8,7 @@ import { type FileHandle, lstat, mkdir, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import { encodeQuery, type RecallSearchPage, searchRecallFile } from "./search.ts";
 
 /** Only tool results larger than this participate. */
 export const THRESHOLD_BYTES = 10 * 1024;
@@ -18,7 +19,7 @@ export const PLACEHOLDER_EXCERPT_BYTES = 1024;
 
 const CHARS_PER_TOKEN = 4;
 const OBSERVATION_ID_PATTERN = /^obs_[a-f0-9]{24}$/u;
-const READ_OBJECT_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW;
+const READ_OBJECT_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const CREATE_OBJECT_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 
 /**
@@ -74,11 +75,19 @@ export function isPureTextResult(message: AgentMessage): message is ToolResultMe
 }
 
 export function textFromResult(message: ToolResultMessage): string {
-	return (message.content as TextContent[]).map((block) => block.text).join("\n");
+	const blocks = message.content as TextContent[];
+	return blocks.length === 1 ? blocks[0]!.text : blocks.map((block) => block.text).join("\n");
 }
 
 export function containsReducerReceipt(text: string): boolean {
-	return text.split("\n").some((line) => line === EVIDENCE_REDUCER_RECEIPT_PREFIX);
+	const marker = EVIDENCE_REDUCER_RECEIPT_PREFIX;
+	let at = text.indexOf(marker);
+	while (at >= 0) {
+		const end = at + marker.length;
+		if ((at === 0 || text[at - 1] === "\n") && (end === text.length || text[end] === "\n")) return true;
+		at = text.indexOf(marker, end);
+	}
+	return false;
 }
 
 /**
@@ -101,9 +110,8 @@ export function createObservation(
 	thresholdBytes = THRESHOLD_BYTES,
 ): Observation | undefined {
 	const text = textFromResult(message);
-	if (containsReducerReceipt(text)) return undefined;
 	const bytes = Buffer.byteLength(text, "utf8");
-	if (bytes <= thresholdBytes) return undefined;
+	if (bytes <= thresholdBytes || containsReducerReceipt(text)) return undefined;
 	if (!runtimeRoot) throw new Error("SoL-Pi runtime directory is unavailable");
 
 	const contentHash = hash(text);
@@ -160,8 +168,12 @@ export async function ensureStored(observation: Observation): Promise<void> {
 }
 
 export function completeLineExcerpt(text: string, budgetBytes: number, fromEnd: boolean): string {
-	const lines = text.split(/(?<=\n)/);
-	const selected: string[] = [];
+	if (budgetBytes <= 0) return "";
+	// No fitting excerpt can have more UTF-16 units than bytes. Include one extra
+	// unit so a line cut by the window can never look like a fitting whole line.
+	const window = fromEnd ? text.slice(-budgetBytes - 1) : text.slice(0, budgetBytes + 1);
+	const lines = window.split(/(?<=\n)/);
+	let selectedLength = 0;
 	let selectedBytes = 0;
 	let index = fromEnd ? lines.length - 1 : 0;
 
@@ -170,13 +182,12 @@ export function completeLineExcerpt(text: string, budgetBytes: number, fromEnd: 
 		if (line === undefined) break;
 		const lineBytes = Buffer.byteLength(line, "utf8");
 		if (selectedBytes + lineBytes > budgetBytes) break;
-		if (fromEnd) selected.unshift(line);
-		else selected.push(line);
+		selectedLength += line.length;
 		selectedBytes += lineBytes;
 		index += fromEnd ? -1 : 1;
 	}
 
-	return selected.join("");
+	return fromEnd ? window.slice(window.length - selectedLength) : window.slice(0, selectedLength);
 }
 
 export function placeholderFor(observation: Observation): string {
@@ -214,18 +225,44 @@ function trimUtf8End(buffer: Buffer, limit: number): number {
 	return end;
 }
 
-export async function readRecallChunk(
+/** Both raw paging and search must use the same archive and file-descriptor checks. */
+async function withRecallFile<T>(
 	path: string,
 	offset: number,
-	limits: { readonly maxBytes: number; readonly maxLines: number },
-): Promise<RecallChunk> {
+	read: (handle: FileHandle, size: number) => Promise<T>,
+): Promise<T> {
+	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Offset must be a non-negative safe integer");
+	const directory = await lstat(dirname(path));
+	if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error("Archive directory is not a regular directory");
 	const handle = await open(path, READ_OBJECT_FLAGS);
 	try {
 		const fileStats = await handle.stat();
 		if (!fileStats.isFile()) throw new Error("Stored observation is not a regular file");
 		if (offset > fileStats.size) throw new Error(`Offset ${offset} exceeds observation size ${fileStats.size}`);
+		return await read(handle, fileStats.size);
+	} finally {
+		await handle.close();
+	}
+}
 
-		const available = Math.max(0, fileStats.size - offset);
+export async function searchRecall(
+	path: string,
+	query: string,
+	offset: number,
+	signal?: AbortSignal,
+): Promise<RecallSearchPage> {
+	signal?.throwIfAborted();
+	const needle = encodeQuery(query);
+	return withRecallFile(path, offset, (handle, size) => searchRecallFile(handle, size, needle, offset, signal));
+}
+
+export async function readRecallChunk(
+	path: string,
+	offset: number,
+	limits: { readonly maxBytes: number; readonly maxLines: number },
+): Promise<RecallChunk> {
+	return withRecallFile(path, offset, async (handle, size) => {
+		const available = size - offset;
 		const buffer = Buffer.alloc(Math.min(available, limits.maxBytes + 4));
 		const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
 		let end = Math.min(bytesRead, limits.maxBytes);
@@ -248,9 +285,7 @@ export async function readRecallChunk(
 			bytes: chunk.length,
 			lines: countBufferLines(chunk),
 			nextOffset,
-			eof: nextOffset >= fileStats.size,
+			eof: nextOffset >= size,
 		};
-	} finally {
-		await handle.close();
-	}
+	});
 }

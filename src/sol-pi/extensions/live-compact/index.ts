@@ -56,6 +56,9 @@ import { createAiPlanner } from "./ai-planner.ts";
 import { liveCard } from "./card.ts";
 import { createDynamicCompactExtension } from "./dynamic.ts";
 import { scanCandidates } from "./policy.ts";
+import { BATCH_BEGIN, completionDrafts, findIncompleteBatches } from "./commit.ts";
+import { HistoryIndex } from "./history-index.ts";
+import { registerContextRecall } from "./recall.ts";
 import { buildLiveCompactSettingFields, canOpenSettingsTui, openLiveCompactSettingsPane } from "./settings-pane.ts";
 import { LiveCompactConfigResolver } from "./settings-store.ts";
 
@@ -103,6 +106,9 @@ export interface LiveCompactSnapshot {
 
 export interface LiveCompactExtensionOptions {
 	readonly config: LiveCompactConfig;
+	/** Standalone SDK sessions use their injected configuration, not the host's Pi files. */
+	readonly configPath?: (ctx: ExtensionContext) => string | undefined;
+	readonly initialContext?: ExtensionContext;
 	/** Test hook: observe the state after each boundary. */
 	readonly onSnapshot?: (snapshot: LiveCompactSnapshot) => void;
 	/** Test hook: clock for the batch budget. */
@@ -159,9 +165,10 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 		let lastShortfall = 0;
 		let nativeCompactions = 0;
 		const configResolver = new LiveCompactConfigResolver(config);
-		const configPathOf = (ctx: ExtensionContext) => findConfigPath(ctx.cwd, getAgentDir(), ctx.isProjectTrusted());
-		const effectiveConfig = (ctx: ExtensionContext): LiveCompactConfig =>
-			configResolver.resolve(ctx, configPathOf(ctx), buildLiveCompactSettingFields(ctx)).config;
+		const configPathOf = options.configPath ?? (() => undefined);
+		const runtimeFields = buildLiveCompactSettingFields();
+		const resolveSettings = (ctx: ExtensionContext) => configResolver.resolve(ctx, configPathOf(ctx), runtimeFields);
+		const effectiveConfig = (ctx: ExtensionContext): LiveCompactConfig => resolveSettings(ctx).config;
 		const ledgers = new Map<string, Ledger>();
 
 		const ledgerFor = (ctx: ExtensionContext): Ledger => {
@@ -200,7 +207,7 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 				LIVE_COMPACT_STATUS_KEY,
 				supported === false
 					? "Ambient Compact inactive (needs Pi >= 0.87)"
-					: `Ambient Compact · target ${percent(levels?.target, window)} · trigger ${percent(levels?.start, window)}`,
+					: `Ambient Compact · local-tools · context ~${percent(lastAfter, window)} · ${lastShortfall ? "protected history · /ambient-compact status" : "trigger " + percent(levels?.start, window)}`,
 			);
 		};
 		const resetMeasurements = (): void => {
@@ -212,12 +219,39 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 			lastShortfall = 0;
 		};
 
-		pi.on("session_start", (_event, ctx) => {
+		// Local sessions normally need no context handler. After switching from AI,
+		// keep past archive links usable and finish any already activated batch.
+		let recallRegistered = false;
+		let recoveryRegistered = false;
+		let recovery: HistoryIndex | undefined;
+		const restoreArchives = (ctx: ExtensionContext) => {
+			recovery = undefined;
+			const branch = ctx.sessionManager.getBranch();
+			if (!branch.some((entry) => entry.type === "custom" && entry.customType === BATCH_BEGIN)) return;
+			if (!recallRegistered) {
+				registerContextRecall(pi);
+				recallRegistered = true;
+			}
+			if (!findIncompleteBatches(branch).length) return;
+			recovery = new HistoryIndex();
+			if (recoveryRegistered) return;
+			recoveryRegistered = true;
+			pi.on("context", (event, current) => {
+				const index = recovery?.update(current.sessionManager);
+				if (!index?.incomplete.length) return;
+				const messages = index.project(event.messages);
+				if (messages) return { messages };
+			});
+		};
+		if (options.initialContext) restoreArchives(options.initialContext);
+		const resetAndPrime = (_event: unknown, ctx: ExtensionContext): void => {
 			resetMeasurements();
 			configResolver.prime(configPathOf(ctx));
-		});
-		pi.on("session_tree", resetMeasurements);
-		pi.on("session_compact", resetMeasurements);
+			restoreArchives(ctx);
+		};
+		pi.on("session_start", resetAndPrime);
+		pi.on("session_tree", resetAndPrime);
+		pi.on("session_compact", resetAndPrime);
 		// Another model has another tokenizer and window: its first turn is not growth.
 		pi.on("model_select", resetMeasurements);
 
@@ -247,7 +281,13 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 			}
 			supported = true;
 			if (event.outcome !== "completed" || ctx.signal?.aborted) return;
+			if (recovery) {
+				const pending = recovery.update(ctx.sessionManager).incomplete;
+				if (pending.length) return { entries: [...event.entries, ...pending.flatMap(completionDrafts)] };
+				recovery = undefined;
+			}
 
+			const started = now();
 			const activeConfig = effectiveConfig(ctx);
 			levels = pressureLevels(ctx.model?.contextWindow, ctx.model?.maxTokens, activeConfig, piCompactionReserve(pi, ctx));
 			if (!levels) {
@@ -262,7 +302,7 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 			);
 			const realInput =
 				lastAssistant >= 0 && previewUnchanged ? requestInputTokens(messages[lastAssistant]!) : undefined;
-			const sample = calibrationSample(realInput, estimateMessagesTokens(messages.slice(0, Math.max(0, lastAssistant))));
+			const sample = realInput === undefined ? undefined : calibrationSample(realInput, estimateMessagesTokens(messages.slice(0, lastAssistant)));
 			if (sample !== undefined) calibration = ema(calibration, sample);
 			const ratio = calibration ?? 1;
 
@@ -277,12 +317,11 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 			let after = projected;
 			const drafts: ContextEditEntryDraft[] = [];
 
-			// Right after new context edits Pi drops provider usage and checks its own uncalibrated
-			// estimate against its threshold, so that estimate must fit as well.
-			let uncalibrated = estimateMessagesTokens(messages);
-			const overPiThreshold = () => levels!.compactionLimit !== undefined && uncalibrated > levels!.compactionLimit;
 
 			if (decision.action === "reduce") {
+				// Only a reduction needs Pi's uncalibrated estimate after edits.
+				let uncalibrated = estimateMessagesTokens(messages);
+				const overPiThreshold = () => levels!.compactionLimit !== undefined && uncalibrated > levels!.compactionLimit;
 				let scan: ReturnType<typeof scanCandidates>;
 				let root: string;
 				try {
@@ -296,12 +335,16 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 					options.onSnapshot?.(snapshot());
 					return;
 				}
-				const started = now();
 				let reclaimed = 0;
+				let attempted = 0;
 				for (const candidate of scan.candidates) {
 					if (reclaimed >= decision.reclaimTokens && !overPiThreshold()) break;
-					if (drafts.length >= activeConfig.limits.maxCandidatesPerPass) break;
-					if (now() - started > activeConfig.limits.batchBudgetMs) break;
+					if (attempted >= activeConfig.limits.maxCandidatesPerPass) break;
+					// Include estimation and scanning in the cooperative budget, but always
+					// allow one card so a long scan cannot starve progress indefinitely.
+					if (ctx.signal?.aborted) return;
+					if (attempted > 0 && now() - started > activeConfig.limits.batchBudgetMs) break;
+					attempted++;
 					try {
 						const observation = createObservation(candidate.message, root, activeConfig.observation.minBytes);
 						if (!observation) continue;
@@ -312,6 +355,7 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 						if (saving <= 0) continue;
 						// Archive first: a card must never name an id that recall cannot serve.
 						await ensureStored(observation);
+						if (ctx.signal?.aborted) return;
 						drafts.push({
 							type: "context_edit",
 							targetId: candidate.entryId,
@@ -329,11 +373,10 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 					}
 				}
 				after = projected - reclaimed;
-				lastShortfall = Math.max(0, decision.reclaimTokens - reclaimed);
-				condensedTotal += drafts.length;
-				reclaimedTotal += reclaimed;
+				const shortfall = Math.max(0, decision.reclaimTokens - reclaimed);
 				await record(ctx, {
 					event: "reduce",
+					elapsedMs: Math.round(now() - started),
 					reason: decision.reason,
 					projected,
 					target: levels.target,
@@ -342,12 +385,17 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 					reclaimGoal: decision.reclaimTokens,
 					reclaimed,
 					condensed: drafts.length,
-					shortfall: lastShortfall,
+					shortfall,
+					attempted,
 					overPiThreshold: overPiThreshold(),
 					candidates: scan.candidates.length,
 					skipped: scan.skipped,
 					calibration: ratio,
 				});
+				if (ctx.signal?.aborted) return;
+				lastShortfall = shortfall;
+				condensedTotal += drafts.length;
+				reclaimedTotal += reclaimed;
 			} else {
 				lastShortfall = 0;
 			}
@@ -359,10 +407,13 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 			return { entries: [...event.entries, ...drafts] };
 		});
 
-		const statusLines = (): string[] => {
+		const statusLines = (ctx: ExtensionContext): string[] => {
 			const window = levels?.contextWindow;
+			const { pendingStrategy, diskError } = resolveSettings(ctx);
 			return [
 				`Ambient Compact: ${supported === false ? "inactive (needs Pi >= 0.87)" : "enabled (local-tools)"}`,
+				...(pendingStrategy ? [`Running: local-tools · Pending: ${pendingStrategy} (/reload)`] : []),
+				...(diskError ? [`Configuration error; using last good settings: ${diskError}`] : []),
 				levels
 					? `levels: target ${percent(levels.target, window)}, trigger ${percent(levels.start, window)}, safe input ${percent(levels.safeInputLimit, window)} of ${window} tokens${levels.clamped ? (levels.inputLimit === levels.compactionLimit ? " (lowered under Pi's compaction threshold)" : " (lowered under the safe limit)") : ""}`
 					: "levels: unknown until the first completed turn with a known model window",
@@ -385,10 +436,14 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 			handler: async (args, ctx) => {
 				const command = args.trim().split(/\s+/u)[0];
 				if (command === "settings" || (!command && canOpenSettingsTui(ctx))) {
+					if (!options.configPath?.(ctx)) {
+						ctx.ui.notify("No settings file is configured for this session. Use /ambient-compact status.", "warning");
+						return;
+					}
 					await openLiveCompactSettingsPane(pi, ctx, {
 						startupConfig: config,
 						getCurrentConfig: effectiveConfig,
-						getSessionState: (c, fields) => configResolver.resolve(c, configPathOf(c), fields).session,
+						getSessionState: (c) => resolveSettings(c).session,
 						onChange: (nextConfig) => {
 							levels = pressureLevels(
 								ctx.model?.contextWindow,
@@ -398,11 +453,19 @@ export function createLiveCompactExtension(options: LiveCompactExtensionOptions)
 							);
 							showStatus(ctx);
 						},
-						extraDetails: () => statusLines(),
+						extraDetails: statusLines,
+						configPathOverride: options.configPath,
 					});
 					return;
 				}
-				ctx.ui.notify(statusLines().join("\n"), "info");
+				if (command === "now" || command === "model") {
+					ctx.ui.notify(
+						`/ambient-compact ${command} is not supported in local-tools. Save dynamic-ai in settings and /reload to use it.`,
+						"warning",
+					);
+					return;
+				}
+				ctx.ui.notify(statusLines(ctx).join("\n"), "info");
 			},
 		};
 		pi.registerCommand("ambient-compact", commandSpec);
@@ -418,5 +481,9 @@ export function registerLiveCompact(
 		createDynamicCompactExtension({ config, planner: createAiPlanner({ config }), initialContext, backgroundCycles: true })(pi);
 		return;
 	}
-	createLiveCompactExtension({ config })(pi);
+	createLiveCompactExtension({
+		config,
+		initialContext,
+		configPath: (ctx) => findConfigPath(ctx.cwd, getAgentDir(), ctx.isProjectTrusted()),
+	})(pi);
 }

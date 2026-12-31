@@ -857,6 +857,10 @@ describe("codex-settings style TUI settings menu & store", () => {
 		expect(index.segments.some((s) => s.kind === "episode")).toBe(true);
 		// The active episode's error result (cur_err) remains strictly protected.
 		expect(index.kept.error_result).toBe(1);
+		const carrier = summaryCarrierText(index.segments[0]!, "Task resolved.", "ctx_test");
+		expect(carrier).toContain("Historical tool errors: 1");
+		expect(carrier).toContain(entries[4]!.sourceEntry.id);
+		expect(carrier).not.toContain(entries[8]!.sourceEntry.id + ". These are attempts");
 
 		// On a 1M context window, 15 consecutive rounds fit in a single segment (default 16 rounds / 80k tokens cap).
 		const manyRounds = [

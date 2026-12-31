@@ -23,15 +23,15 @@
 **`pi-ambient-compact`** 以 **AI 性能（约束与证据保真）> 用户体验 >> token 开销** 为优先级，将上下文稳定控制在 **30%–70% 黄金工作区间**：
 
 1. **🛡️ 有下限（高保真、绝不“剃光头”）**
-   - **关键上下文原样保留**：用户全部原始消息与约束、系统提示、最近 N 个完整工具轮（默认 3 轮，单轮并行调用不拆散）、报错/非纯文本工具结果、以及最新回答永远保持原文，绝不参与压缩。
+   - **关键上下文原样保留**：保留用户原文、系统提示、最近 N 个完整工具轮（默认 3 轮）、非纯文本工具结果和最终回答。当前任务中的工具错误保留原文；更早任务的纯文本错误可在核验后摘要，原文可召回。
    - **Summary + Verification 双模型质量门**：由 `summary` 模型（可配快模型，如 DeepSeek Flash）全局挑选已完成的历史片段并生成摘要，再由 `verification` 模型（可配强模型，如 Gemini / Claude）对照 `<original>` 原文逐段挑刺核验。凡是遗漏失败信息、篡改路径/数字/版本号、把“尝试”写成“已完成”或复述工具输出中提示注入（Prompt Injection）的摘要一律打回重做；重做仍不合格则宁可保留原文。
-   - **100% 落盘归档与无损召回**：每次替换前先做内容寻址（SHA-256）归档。模型随时可通过 `context_recall`（整段历史召回）与 `obs_recall`（大工具输出分页召回）按字节偏移量读取逐字原文；即便跨 fork 或归档文件缺失，也能从当前会话分支的原始记录自愈重建。
+   - **先归档，再替换**：`context_recall`（历史片段）和 `obs_recall`（工具输出）支持按字节分页，也可以传入 `query` 在本地搜索错误码、路径等原文。文件缺失时，会尝试从当前分支重建并核对内容。
 2. **🚧 有上限（严格防超窗、防死锁）**
    - **真实 Token 动态校准**：根据服务商返回的真实 `usage` 实时校准字符/token 比例（消除中文与 JSON 内容约 2 倍的估算偏差），扣除真实输出预留与安全余量得出 `safeInputLimit`，并始终保持在 Pi 原生压缩阈值之下。
-   - **多级安全防线**：达到紧迫线（默认 80%）时自动跨过冷却与最低收益限制立即维护；单次超大输入在发送前自动先触发一轮即时维护，仍放不下则拦截提示；在紧迫线以上若遇模型限流（429/5xx），除单轮内自动退避重试（5s → 15s）外，每 2 分钟或切换模型路由后立即可重试，绝不会因“输入被拦 + 退避等待增长”而死锁。
+   - **提前提醒**：如果一条消息本身就预计放不下，会在发送前提示拆分或改用文件；如果是历史占用过多，会先尝试整理。高水位下遇到限流，可在 2 分钟后或切换模型路由后重试。
 3. **🌊 在 30%–70% 黄金区间里无感自动维持**
-   - **低于启动线（如 70%）零干预**：完全不改写任何历史前缀，保持纯追加（Append-only），100% 保护服务商 Prompt Cache 命中率。
-   - **到达水位集中整理一次**：当上下文升至约 70% 时，在轮次边界（`turn_end` 或 `agent_before_settle`）触发一次全局选择性压缩，一次性回落至 **30%–50%** 的黄金区间，随后进入冷却期（默认间隔 12 次真实请求），让后续数十轮继续享受高缓存命中与充裕窗口。
+   - **平时尽量不打扰**：低水位不主动发起摘要。接近启动线时，优先等当前工具调用结束再整理，减少对缓存的影响。
+   - **目标不是硬指标**：默认在 70% 启动、向 50% 回落。可用内容不足、核验不通过或预算用尽时，可以停在目标之上。
 
 ---
 
@@ -75,21 +75,21 @@
 
 - **即时搜索**：直接输入字符即可按名称、配置键名或描述过滤设置项。
 - **水位与模型自由调节**：
-  - **Compaction strategy**：在 `dynamic-ai`（全局 AI 压缩）与 `local-tools`（本地工具输出收短）之间切换；
+  - **Compaction strategy**：切换 `dynamic-ai` 或 `local-tools` 时按 `Ctrl+S` 保存，然后在各会话执行 `/reload`。运行中的 `dynamic-ai` 检测到切回本地后会先暂停新的 AI 维护。摘要模型会收到用户请求文本和候选历史，核验模型会收到待核验的原文及摘要；不希望额外发送历史请选择 `local-tools`。
   - **Summary model / Verification model**：自动读取 Pi `modelRegistry` 中所有已注册模型供上下选择，也支持选择 `Working model`（跟随当前主模型）或 `Custom (provider/model)…` 手动输入路由（如 `nvidia-inference/nvidia/deepseek-ai/eccn-deepseek-v4.1-flash-1017`）；
   - **Start threshold / Target level / Urgent ceiling**：支持 `30%`、`40%`、`50%`、`60%`、`70%`、`80%` 等预设或自定义百分比（自动校验 `0 < target ≤ start < ceiling < 100`）；
-  - **保护与维护预算**：支持修改 `Keep recent tool rounds`（默认 3 轮）、`Min cycle savings`（默认 10%）、`Cooldown requests`（默认 12 次）、`Retry growth after failure`（默认 5%）、`Max model calls per cycle`（默认 4 次）及超时时间。
+  - **保护与维护预算**：支持修改 `Keep recent tool rounds`（默认 3 轮）、`Min cycle savings`（默认 10%）、`Cooldown requests`（默认 12 次）、`Retry growth after failure`（默认 5%）、`Model steps per cycle`（默认全部波次共 4 步，另有最多 4 次重试）及超时时间。
 - **草稿（`*`）、单会话应用（`~`）与跨会话热加载保存（`Ctrl+S`）**：
   - 修改后的选项先标为草稿 `*`，不会立即写盘；
   - 在底部动作栏选择 **Apply to session**：仅应用到当前会话（显示 `~` 标记，写入会话条目，不修改磁盘上的 `sol-pi.json`）；
-  - 按 **`Ctrl+S`** 或选择 **Save and close**：通过 `.settings-lock` 文件锁和字段 SHA-256 冲突检测，原子写入 `~/.pi/agent/sol-pi.json`（或受信任项目的 `.pi/sol-pi.json`）；**其他正在运行的 Pi 会话会在下一轮自动热加载更新后的磁盘配置**，同时保留各自会话内的单独覆写；
+  - 按 **`Ctrl+S`** 或选择 **Save and close**：通过 `.settings-lock` 文件锁和字段 SHA-256 冲突检测，原子写入 `~/.pi/agent/sol-pi.json`（或受信任项目的 `.pi/sol-pi.json`）；**其他正在运行的 Pi 会话会在下一轮自动热加载水位、路由等设置（策略除外）**，同时保留各自会话内的单独覆写；
   - 选择 **Run maintenance now**：直接在面板内立即触发一轮维护压缩，顶部状态栏实时显示结果；
   - 按 **`F1`**（或选择 **Details, errors, and save target**）：查看当前水位百分比、有效模型路由来源、最近一次边界与压缩详情以及保存目标路径；
   - 按 **`Esc`**：取消当前子编辑器，或丢弃未应用的草稿并关闭面板。
 
 ### 2. 命令行子命令
 
-在 TUI 或非 TUI 模式下均可直接使用子命令：
+在 TUI 或非 TUI 模式下均可查询状态。`now` 和 `model` 仅适用于 `dynamic-ai`。手动整理时按 Esc 会取消本次尚未提交的整理，等任务退出后再显示结果。
 
 | 命令 | 作用 |
 |---|---|
@@ -99,6 +99,7 @@
 | `/ambient-compact model` | 查看当前生效的 `summary` 与 `verification` 模型路由及来源（`session` / `global` / `startup`） |
 | `/ambient-compact model summary <provider>/<model>` | 仅在当前会话覆盖生成摘要的模型（将 `summary` 换为 `verification` 可设置核验模型） |
 | `/ambient-compact model summary default` | 清除当前会话的模型覆盖，恢复继承全局或启动配置 |
+| `/ambient-compact model summary working` | 明确跟随当前工作模型，即使配置文件指定了其他模型 |
 | `/ambient-compact model summary <provider>/<model> --global` | 校验并原子写入有效 `sol-pi.json`，其他正在运行的会话在下一轮自动热加载生效 |
 
 ---
@@ -170,9 +171,9 @@
 1. **完整阅读安装协议**：在执行任何安装或配置命令前，先完整读取 [`agents-install.md`](agents-install.md)。
 2. **环境与受测 Pi 版本要求**：
    - 需要 Node.js `>=22.19.0`。
-   - 已测试的 Pi 版本包括：`1.5.2`（最新受测默认版本）、`1.3.0`、`1.0.4`、`0.84.2`（最低支持基线，Ambient Compact 需 `>=0.87.0`）。全新安装 Pi 时使用：
+   - 已测试的 Pi 版本包括：`1.11.0`（最新受测默认版本）、`1.5.2`、`1.3.0`、`1.0.4`、`0.84.2`（最低支持基线，Ambient Compact 需 `>=0.87.0`）。全新安装 Pi 时使用：
      ```bash
-     npm install --global @earendil-works/pi-coding-agent@1.5.2
+     npm install --global @earendil-works/pi-coding-agent@1.11.0
      ```
 3. **克隆与本地校验（Phase 1）**：
    ```bash
@@ -218,8 +219,8 @@
 | [English README](README.en.md) | 英文版完整项目说明与使用指南 |
 | [AI 安装与配置协议 (`agents-install.md`)](agents-install.md) | 面向 Codex / Claude Code / Pi 的分阶段可复现安装、配置与验收标准 |
 | [配置参考 (`docs/configuration.md`)](docs/configuration.md) | 配置文件搜索顺序、`liveCompact` 完整 Schema、TUI 面板与命令说明 |
-| [动态全局压缩方案 (`docs/ambient-compact-dynamic-plan.md`)](docs/ambient-compact-dynamic-plan.md) | `dynamic-ai` 策略的架构设计、G0–G3 验证记录与真实数据抽样结果 |
-| [高保留模式总方案 (`docs/ambient-compact-plan.md`)](docs/ambient-compact-plan.md) | 初版水位状态机设计与 P0–P1 实施记录 |
+| [动态全局压缩方案 (`docs/live-compact-dynamic-plan.md`)](docs/live-compact-dynamic-plan.md) | `dynamic-ai` 策略的架构设计、G0–G3 验证记录与真实数据抽样结果 |
+| [高保留模式总方案 (`docs/live-compact-plan.md`)](docs/live-compact-plan.md) | 初版水位状态机设计与 P0–P1 实施记录 |
 | [兼容性说明 (`docs/compatibility.md`)](docs/compatibility.md) | 支持的 Pi 版本、公开 API 与 [Codemode](docs/compatibility.md#codemode) 兼容性 |
 | [安全说明 (`SECURITY.md`)](SECURITY.md) | 本地归档目录、远程模型调用路由与凭据隔离原则 |
 

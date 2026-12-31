@@ -346,6 +346,7 @@ describe("action fusion then_run", () => {
 			const result = await run;
 			expect((result as { isError?: boolean }).isError).toBe(true);
 			expect(text(result)).toContain("Successfully wrote");
+			expect(text(result)).toContain("Only the follow-up failed; no rollback was performed.");
 			expect(text(result)).toContain("[then_run:failed]\nvalidation failed");
 			expect(text(result)).toContain("Command exited with code 7");
 			expect(text(result)).not.toContain("[then_run:succeeded]");

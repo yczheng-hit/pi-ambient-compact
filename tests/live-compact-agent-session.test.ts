@@ -378,9 +378,8 @@ describe("Live Compact feature wiring", () => {
 		const live = register({ ...base, liveCompact: parseLiveCompactConfig({ enabled: true }) });
 		expect(live.tools).toContain("obs_recall");
 		expect(live.commands).toEqual(["ambient-compact"]);
-		// ObservationPack registers no context handler; OCC still observes context for request counts.
-		expect(live.events.filter((event) => event === "context").length).toBe(
-			legacy.events.filter((event) => event === "context").length - 1,
-		);
+		// Neither ObservationPack nor the plan-only OCC needs to receive all messages.
+		expect(live.events).not.toContain("context");
+		expect(live.events).toContain("turn_start");
 	});
 });

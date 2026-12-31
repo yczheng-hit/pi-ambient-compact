@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 /**
- * TUI settings pane for Live Compact (`/live-compact` or `/live-compact settings`),
+ * TUI settings pane for Live Compact (`/ambient-compact` or `/ambient-compact settings`),
  * modeled after `/codex-settings`.
  */
 import { join } from "node:path";
@@ -20,7 +20,6 @@ import { type SettingsMenuFactory, settingsMenu, waitForSettingsIdle } from "./s
 import {
 	configToSettingValues,
 	LIVE_COMPACT_SESSION_SETTINGS_TYPE,
-	readSessionSettings,
 	type SettingsField,
 	type SettingsSessionState,
 	SettingsStore,
@@ -74,7 +73,7 @@ export function buildLiveCompactSettingFields(ctx?: ExtensionContext): SettingsF
 	const routeField = (id: "summaryRoute" | "verificationRoute", label: string, description: string): SettingsField => ({
 		id,
 		label,
-		description,
+		description: `${description} Save writes only model choices made in this menu.`,
 		choices: modelChoices,
 		customText: {
 			placeholder: "provider/model",
@@ -86,8 +85,8 @@ export function buildLiveCompactSettingFields(ctx?: ExtensionContext): SettingsF
 	return [
 		{
 			id: "strategy",
-			label: "Compaction strategy",
-			description: "dynamic-ai summarizes global history segments with AI; local-tools condenses old large tool outputs.",
+			label: "Compaction strategy (disk)",
+			description: "Save to disk and /reload to switch. dynamic-ai sends history to AI; local-tools condenses tool outputs locally.",
 			choices: ["dynamic-ai", "local-tools"],
 		},
 		routeField(
@@ -155,8 +154,8 @@ export function buildLiveCompactSettingFields(ctx?: ExtensionContext): SettingsF
 		},
 		{
 			id: "maxCallsPerCycle",
-			label: "Max model calls per cycle",
-			description: "Maximum generation + verification model calls in one dynamic-ai cycle.",
+			label: "Model steps per cycle",
+			description: "Across all waves, including verification. Retries have a separate equal allowance (up to twice this many requests total).",
 			choices: [2, 4, 6, 8],
 			number: { min: 2, max: 8, integer: true, unit: "calls" },
 		},
@@ -304,12 +303,22 @@ export async function openLiveCompactSettingsPane(
 					validateSettingsThresholds(values, currentValues);
 					settingValuesToConfig(values, currentConfig);
 				},
+				onReloadRequired: (message) => ctx.ui.notify(message, "warning"),
 				apply: (values, nextSession) => {
 					const nextConfig = settingValuesToConfig(values, currentConfig);
-					pi.appendEntry(
-						LIVE_COMPACT_SESSION_SETTINGS_TYPE,
-						sessionSettingsEntry(sessionId, values, nextSession),
-					);
+					// Unchanged session routes need no snapshot when saving an unrelated disk field.
+					// A reset still needs one, even when it leaves no overrides.
+					const previous = sessionState.changes;
+					const next = nextSession.changes;
+					if (
+						Object.keys(next).length !== Object.keys(previous).length ||
+						Object.keys(next).some((id) => !Object.hasOwn(previous, id) || previous[id] !== next[id])
+					) {
+						pi.appendEntry(
+							LIVE_COMPACT_SESSION_SETTINGS_TYPE,
+							sessionSettingsEntry(sessionId, values, nextSession),
+						);
+					}
 					options.onChange(nextConfig, nextSession);
 				},
 			}),

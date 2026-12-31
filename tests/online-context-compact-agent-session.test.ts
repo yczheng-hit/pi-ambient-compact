@@ -238,22 +238,20 @@ function reminders(sessionManager: SessionManager, content: string): number {
 		).length;
 }
 
-type DeclaredTool = { readonly name: string; readonly description: string };
-
 /** Tools declared to the model by Pi 1.0 system messages, after any loadout hook hid some. */
-function declaredTools(context: unknown): DeclaredTool[] {
-	const declared = new Map<string, DeclaredTool>();
+function declaredToolNames(context: unknown): string[] {
+	const declared = new Set<string>();
 	for (const message of (context as { messages?: readonly unknown[] }).messages ?? []) {
 		const system = message as {
 			role?: string;
-			toolsAdded?: readonly DeclaredTool[];
+			toolsAdded?: readonly { name: string }[];
 			toolsRemoved?: readonly (string | { name: string })[];
 		};
 		if (system.role !== "system") continue;
 		for (const tool of system.toolsRemoved ?? []) declared.delete(typeof tool === "string" ? tool : tool.name);
-		for (const tool of system.toolsAdded ?? []) declared.set(tool.name, tool);
+		for (const tool of system.toolsAdded ?? []) declared.add(tool.name);
 	}
-	return [...declared.values()];
+	return [...declared].sort();
 }
 
 function compactions(sessionManager: SessionManager): number {
@@ -490,30 +488,25 @@ describe("Online Context Compact with a real AgentSession", () => {
 describe.skipIf(createCodemodeExtension === undefined)("Online Context Compact with Pi codemode", () => {
 	for (const mode of ["on", "only"] as const) {
 		it(`keeps update_plan model-only and compacts at a direct boundary in codemode "${mode}" mode`, async () => {
-			const scriptAttempt = [
-				"try {",
-				`  await tools.update_plan({ steps: ${JSON.stringify(DONE)} });`,
-				'  text("update_plan resolved");',
-				"} catch (error) {",
-				'  text("update_plan unavailable: " + String(error && error.message));',
-				"}",
-				'text("tools: " + Object.keys(tools).sort().join(","));',
-			].join("\n");
-			let firstRequest:
-				| { declared: string[]; codemodeDescription: string; readDescription: string; updatePlanDescription: string }
-				| undefined;
+			const scriptAttempt = `
+const out = { names: Object.keys(tools).sort(), signatures: [] };
+for (const name of ["read", "update_plan"]) {
+  const declaration = typeof api === "function" ? await api(name) : await describeTool(name);
+  if (declaration?.includes(name + "(")) out.signatures.push(name);
+}
+try {
+  await tools.update_plan({ steps: ${JSON.stringify(DONE)} });
+  out.updatePlan = "resolved";
+} catch (error) {
+  out.updatePlan = "unavailable: " + String(error && error.message);
+}
+text(JSON.stringify(out));
+`;
+			let firstDeclared: string[] | undefined;
 			let scriptOutput = "";
 			const route = (step: FauxResponseStep): FauxResponseStep =>
 				async (context, options, state, model) => {
-					if (!firstRequest) {
-						const tools = declaredTools(context);
-						firstRequest = {
-							declared: tools.map((tool) => tool.name).sort(),
-							codemodeDescription: tools.find((tool) => tool.name === "codemode")?.description ?? "",
-							readDescription: tools.find((tool) => tool.name === "read")?.description ?? "",
-							updatePlanDescription: tools.find((tool) => tool.name === "update_plan")?.description ?? "",
-						};
-					}
+					firstDeclared ??= declaredToolNames(context);
 					const last = context.messages.at(-1);
 					if (last?.role === "toolResult" && last.toolName === "codemode") {
 						scriptOutput = last.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
@@ -538,17 +531,15 @@ describe.skipIf(createCodemodeExtension === undefined)("Online Context Compact w
 				async (run) => {
 					expect(run.extensionErrors).toEqual([]);
 					// update_plan stays declared to the model, and codemode never offers it to scripts.
-					expect(firstRequest?.declared).toContain("codemode");
-					expect(firstRequest?.declared).toContain("update_plan");
-					expect(firstRequest?.declared.includes("read")).toBe(mode === "on");
-					expect(firstRequest?.codemodeDescription).not.toMatch(/update_plan/u);
-					expect(firstRequest?.updatePlanDescription).not.toMatch(/tools\.update_plan/u);
-					// A direct tool, for contrast: described as script-callable ("on") or listed by codemode ("only").
-					if (mode === "on") expect(firstRequest?.readDescription).toMatch(/tools\.read\(/u);
-					else expect(firstRequest?.codemodeDescription).toMatch(/### `read`/u);
-					expect(scriptOutput).toMatch(/update_plan unavailable/u);
-					expect(scriptOutput).not.toMatch(/update_plan resolved/u);
-					expect(scriptOutput).not.toMatch(/tools: .*update_plan/u);
+					expect(firstDeclared).toEqual(mode === "on" ? ["codemode", "read", "update_plan"] : ["codemode", "update_plan"]);
+					// Pi prefixes script results with timing information. Check the sandbox's own catalog
+					// and discovery signatures, with read as the positive control in either mode.
+					const payload = scriptOutput.slice(scriptOutput.indexOf("{"), scriptOutput.lastIndexOf("}") + 1);
+					expect(JSON.parse(payload)).toEqual({
+						names: ["read"],
+						signatures: ["read"],
+						updatePlan: expect.stringMatching(/^unavailable: .*update_plan does not exist/u),
+					});
 					expect(run.toolStarts.filter((start) => start.toolName === "update_plan")).toEqual([
 						{ toolName: "update_plan", toolCallId: "plan-open-1" },
 						{ toolName: "update_plan", toolCallId: "plan-done-1" },

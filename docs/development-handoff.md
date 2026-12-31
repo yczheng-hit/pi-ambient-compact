@@ -20,7 +20,7 @@ git remote -v
 
 70%/80%、近期保护、摘要/核验模型、后台并发与时限均须可配置。实现配置解析、preflight、示例或配置测试前，读取 [Live Compact 配置规范](live-compact-config-plan.md)；它规定分组字段、默认值、范围和生效时机，安全校验不得通过配置绕过。
 
-当前开发依赖为 Pi 1.5.2。本机此前的 Pi 1.5.0 API 探测通过，但不在已测试集合，strict 检查失败；不能以此宣称下一阶段的提交恢复和请求准入可用，必须独立验证。
+当前开发依赖为 Pi 1.11.0。本机此前的 Pi 1.5.0 API 探测通过，但不在已测试集合，strict 检查失败；不能以此宣称下一阶段的提交恢复和请求准入可用，必须独立验证。
 
 - 开发目录：SoL-Pi fork 的本地检出。
 - origin：<https://github.com/yczheng-hit/SoL-Pi>。
@@ -38,7 +38,7 @@ git remote -v
 - GitHub fork 创建，并验证 parent 为 NVlabs/SoL-Pi；本地仓库迁移；origin/upstream 核对。
 - 源码静态阅读与方案设计。
 - P0：Phase 1 检出验证。开发依赖升级为 Pi 1.5.2，确认了事件顺序与公开边界 API。
-- P1：`extensions/live-compact/`、共享配置 schema、`/live-compact` 状态命令，以及单元测试、AgentSession 测试和真实 CLI 启动测试。
+- P1：`extensions/live-compact/`、共享配置 schema、`/ambient-compact` 状态命令，以及单元测试、AgentSession 测试和真实 CLI 启动测试。
 
 - 文档：README 新增“Changes in this fork”与 Live Compact 安装配置说明；`agents-install.md` 新增 `live-compact` 配置方案（版本门槛、`--require-live-compact` preflight、通过 RPC `get_commands` 确认已注册）；新增 `sol-pi.live-compact.example.json`。
 

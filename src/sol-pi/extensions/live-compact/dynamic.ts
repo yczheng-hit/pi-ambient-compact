@@ -11,7 +11,7 @@
  *
  * Cycles run at the two boundaries G0 verified, `turn_end` (mid-run) and
  * `agent_before_settle` (end of run), where the batch is returned as boundary
- * drafts. A cycle can also run outside a boundary: `/live-compact now`, or an
+ * drafts. A cycle can also run outside a boundary: `/ambient-compact now`, or an
  * input that would not fit. There only the batch's begin marker is appended
  * (custom entries can be appended at any time); the interrupted-batch path then
  * applies the edits in memory to the next request and persists them at the
@@ -45,16 +45,15 @@ import {
 	type SessionEntry,
 	type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { CancellableLoader, Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { CancellableLoader } from "@earendil-works/pi-tui";
 import { findConfigPath } from "../../config.ts";
 import type { LiveCompactConfig } from "../../live-compact-config.mjs";
 import { runtimeRoot } from "../../runtime-paths.ts";
-import { renderSolPiTool } from "../../tui.ts";
+import { registerContextRecall } from "./recall.ts";
 import { createLedger, type Ledger } from "../observation-pack/ledger.ts";
-import { countLines, hash, readRecallChunk, type RecallChunk } from "../observation-pack/observation.ts";
+import { hash } from "../observation-pack/observation.ts";
 import { resolveCompactionTokenSettings } from "../online-context-compact/extension.ts";
-import { archiveText, type ArchivedSegment, CONTEXT_ARCHIVE_PATTERN, contextArchivePath, rebuildArchive } from "./archive.ts";
+import { archiveText, type ArchivedSegment } from "./archive.ts";
 import {
 	CHARS_PER_TOKEN,
 	calibrationSample,
@@ -71,11 +70,12 @@ import type { BatchBegin } from "./commit.ts";
 import { BATCH_BEGIN, batchDrafts, completionDrafts, findIncompleteBatches, orderPrefixSafe, type PlannedEdit } from "./commit.ts";
 import { LIVE_CARD_HEADER } from "./card.ts";
 import type { BatchMeta } from "./archive.ts";
-import { type Planner, type PlanUsage, renderSegment, userTurns } from "./planner.ts";
-import { describeRoute, parseRouteArgument, ROUTE_KINDS, ROUTES_ENTRY, type RouteKind, RouteStore, writeGlobalRoute } from "./routes.ts";
+import { createCallBudget, type Planner, type PlanUsage, renderSegment, userTurns } from "./planner.ts";
+import { describeRoute, parseRouteArgument, ROUTE_KINDS, ROUTES_ENTRY, type RouteKind, type EffectiveRoutes, writeGlobalRoute } from "./routes.ts";
 import { buildLiveCompactSettingFields, canOpenSettingsTui, openLiveCompactSettingsPane } from "./settings-pane.ts";
 import { LiveCompactConfigResolver } from "./settings-store.ts";
-import { indexSegments, isHallucinatedSummaryText, LEGACY_DISINFECT_PREFIX, stripSummaryHeader, type Segment, segmentEdits, summaryCarrierText } from "./segments.ts";
+import { indexSegments, type Segment, segmentEdits, summaryCarrierText } from "./segments.ts";
+import { HistoryIndex } from "./history-index.ts";
 import { validateToolPairing } from "./validator.ts";
 
 export const DYNAMIC_STATE_ENTRY = "sol-pi-live-compact-dynamic-v1";
@@ -142,8 +142,7 @@ export interface DynamicCompactOptions {
 	readonly initialContext?: ExtensionContext;
 	/**
 	 * Run boundary maintenance cycles asynchronously in the background when projected usage is
-	 * within safeInputLimit, so turn_end / agent_before_settle return in <1ms and never block
-	 * the foreground prompt in Working state.
+	 * within safeInputLimit, so the foreground need not wait for model calls.
 	 */
 	readonly backgroundCycles?: boolean;
 }
@@ -159,8 +158,6 @@ type CycleResult = {
 	readonly state: DynamicState;
 };
 
-const RECALL_MAX_BYTES = 16 * 1024;
-const RECALL_LIMITS = { maxBytes: RECALL_MAX_BYTES - 512, maxLines: 398 };
 const NO_USAGE: PlanUsage = { calls: 0, inputTokens: 0, outputTokens: 0 };
 
 function hasBoundaryApi(event: Partial<BoundaryEvent>): boolean {
@@ -181,6 +178,17 @@ function piCompactionReserve(pi: ExtensionAPI, ctx: ExtensionContext): number | 
 	return resolveCompactionTokenSettings(settings, ctx.model).reserveTokens;
 }
 
+/** No provider usage yet. Include the available system text and active tool schemas. */
+function initialOverhead(pi: ExtensionAPI, ctx: ExtensionContext): number {
+	const prompt = ctx.getSystemPrompt?.() ?? "";
+	const active = new Set(pi.getActiveTools?.() ?? []);
+	let chars = prompt.length;
+	for (const tool of pi.getAllTools?.() ?? []) {
+		if (active.has(tool.name)) chars += tool.name.length + tool.description.length + JSON.stringify(tool.parameters).length;
+	}
+	return Math.ceil(chars / CHARS_PER_TOKEN);
+}
+
 function latestState(branch: readonly SessionEntry[]): DynamicState | undefined {
 	for (let index = branch.length - 1; index >= 0; index -= 1) {
 		const entry = branch[index]!;
@@ -196,22 +204,6 @@ function requestCount(branch: readonly SessionEntry[]): number {
 	return branch.filter((entry) => entry.type === "message" && entry.message.role === "assistant").length;
 }
 
-function contentOf(message: AgentMessage): unknown {
-	return (message as { content?: unknown }).content;
-}
-
-/**
- * Identity of a not-yet-edited message across Pi's structured clones: role, timestamp, first
- * tool id, and a hash of its content (timestamps alone can collide within a millisecond).
- */
-function messageKey(message: AgentMessage): string {
-	const record = message as { role: string; timestamp?: unknown; toolCallId?: string };
-	const content = contentOf(message);
-	const firstCall = Array.isArray(content)
-		? (content as Array<{ type?: string; id?: string }>).find((block) => block?.type === "toolCall")?.id
-		: undefined;
-	return `${record.role}:${String(record.timestamp)}:${record.toolCallId ?? firstCall ?? ""}:${hash(JSON.stringify(content ?? null)).slice(0, 16)}`;
-}
 
 function percent(tokens: number | undefined, window: number | undefined): string {
 	if (tokens === undefined || !window) return "?";
@@ -359,10 +351,13 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 		let activeBgPromise: Promise<void> | undefined;
 		let inToolLoop = false;
 		let stagedBgResult: { readonly result: CycleResult; readonly projectedAtStart: number } | undefined;
-		const skippedCounts = new Map<string, number>();
+		let history = new HistoryIndex();
+		let lifetime = new AbortController();
+		let activity: string | undefined;
 		const retriedUserEntryIds = new Set<string>();
 		let pendingRetryReminder = false;
-		const routeStore = new RouteStore(config);
+		const runtimeFields = buildLiveCompactSettingFields();
+		let pauseReason: string | undefined;
 		const configResolver = new LiveCompactConfigResolver(config);
 		const ledgers = new Map<string, Ledger>();
 
@@ -387,6 +382,10 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			else console.error(`[sol-pi] ${message}`);
 		};
 		const reset = (): void => {
+			history = new HistoryIndex();
+			lastReport = undefined;
+			lifetime.abort();
+			lifetime = new AbortController();
 			bgAbort?.abort();
 			bgAbort = undefined;
 			activeBgPromise = undefined;
@@ -396,7 +395,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			levels = undefined;
 			calibration = undefined;
 			lastAfter = undefined;
-			skippedCounts.clear();
+			activity = undefined;
 			retriedUserEntryIds.clear();
 			pendingRetryReminder = false;
 			noGain = undefined;
@@ -446,19 +445,23 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				);
 			}
 		});
-		pi.on("session_shutdown", () => {
-			bgAbort?.abort();
-			bgAbort = undefined;
-		});
+		pi.on("session_shutdown", reset);
 		if (options.initialContext) {
 			queueMicrotask(() => resetAndShow(undefined, options.initialContext!));
 		}
 
-		const effectiveConfig = (ctx: ExtensionContext): LiveCompactConfig =>
-			configResolver.resolve(ctx, configPathOf(ctx), buildLiveCompactSettingFields(ctx)).config;
-		const routesFor = (ctx: ExtensionContext) => routeStore.effective(ctx.sessionManager.getBranch(), configPathOf(ctx));
-		const routeFingerprint = (ctx: ExtensionContext): string => {
-			const routes = routesFor(ctx);
+		const resolveSettings = (ctx: ExtensionContext) => {
+			const settings = configResolver.resolve(ctx, configPathOf(ctx), runtimeFields);
+			pauseReason = !settings.config.enabled ? "disabled" : settings.pendingStrategy;
+			if (pauseReason) {
+				bgAbort?.abort();
+				stagedBgResult = undefined;
+			}
+			return settings;
+		};
+		const effectiveConfig = (ctx: ExtensionContext) => resolveSettings(ctx).config;
+		const routesFor = (ctx: ExtensionContext) => resolveSettings(ctx).routes;
+		const routeFingerprint = (routes: EffectiveRoutes): string => {
 			return ROUTE_KINDS.map((kind) => describeRoute(routes[kind].call)).join(" | ");
 		};
 		const levelsFor = (ctx: ExtensionContext) =>
@@ -558,29 +561,30 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					}
 				}
 			}
-			for (const [id, count] of skippedCounts) {
-				if (count > (counts.get(id) ?? 0)) counts.set(id, count);
-			}
 			return counts;
 		};
 
 		function showBarStatus(ctx: ExtensionContext): void {
 			if (!ctx.hasUI || typeof ctx.ui?.setStatus !== "function") return;
-			if (running) {
-				ctx.ui.setStatus(DYNAMIC_STATUS_KEY, "Ambient Compact: reviewing history…");
-				return;
-			}
 			const currentLevels = levels ?? levelsFor(ctx);
 			if (!currentLevels) {
 				ctx.ui.setStatus(DYNAMIC_STATUS_KEY, "Ambient Compact: dynamic-ai");
 				return;
 			}
 			const window = currentLevels.contextWindow;
-			const pending = findIncompleteBatches(ctx.sessionManager.getBranch()).length > 0;
-			ctx.ui.setStatus(
-				DYNAMIC_STATUS_KEY,
-				`Ambient Compact · target ${percent(currentLevels.target, window)} · trigger ${percent(currentLevels.start, window)}${pending ? " · batch pending" : ""}`,
-			);
+			const pending = history.update(ctx.sessionManager).incomplete.length > 0;
+			if (pauseReason) {
+				status(ctx, `Ambient Compact · AI paused · /reload for ${pauseReason}`);
+				return;
+			}
+			const details = running ? activity ?? "reviewing history…"
+				: pending ? "batch pending · applies on next request"
+				: stagedBgResult ? "ready · waiting for tool loop"
+				: (lastAfter ?? 0) >= currentLevels.start && lastReport?.outcome === "failed" ? "maintenance failed · /ambient-compact status"
+				: (lastAfter ?? 0) >= currentLevels.start && lastReport?.reason === "no_candidates" ? "no eligible history"
+				: `trigger ${percent(currentLevels.start, window)}`;
+			const used = lastAfter === undefined ? "dynamic-ai" : `context ~${percent(lastAfter, window)}`;
+			status(ctx, `Ambient Compact · ${used} · ${details}`);
 		}
 
 		/** Calibrated input estimate for the next request, from a boundary preview. */
@@ -590,23 +594,31 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			const previewUnchanged = event.entries.every(
 				(entry: SessionBoundaryDraft) => entry.type !== "context_edit" && entry.type !== "compaction",
 			);
-			const realInput = lastAssistant >= 0 && previewUnchanged ? requestInputTokens(messages[lastAssistant]!) : undefined;
-			const sample = calibrationSample(realInput, estimateMessagesTokens(messages.slice(0, Math.max(0, lastAssistant))));
+			const estimates = history.measure(messages, Math.max(0, lastAssistant), event.entries.length > 0);
+			const realInput = lastAssistant >= 0 && previewUnchanged && !history.editedAfterAssistant
+				? requestInputTokens(messages[lastAssistant]!) : undefined;
+			// Pending edits were overlaid for the request, not for this raw preview.
+			const sample = history.incomplete.length ? undefined : calibrationSample(realInput, estimates.prefix);
 			if (sample !== undefined) calibration = ema(calibration, sample);
 			const ratio = calibration ?? 1;
 			return realInput !== undefined
-				? realInput + Math.ceil(estimateMessagesTokens(messages.slice(lastAssistant)) * ratio)
-				: Math.ceil(estimateMessagesTokens(messages) * ratio);
+				? realInput + Math.ceil(estimates.tail * ratio)
+				: Math.ceil(estimates.total * ratio);
 		};
 
-		const report = (value: CycleReport): void => {
+		const report = (ctx: ExtensionContext, value: CycleReport): void => {
 			lastReport = value;
+			if (value.outcome === "committed") noGain = undefined;
+			else if (value.outcome !== "skipped" && value.outcome !== "aborted") noGain = { projected: value.projected };
+			if (value.boundary !== "command" && value.outcome === "failed") {
+				notify(ctx, `Ambient Compact: maintenance failed (${value.reason.slice(0, 200)}). History is unchanged. /ambient-compact status`, "warning");
+			}
 			options.onReport?.(value);
 		};
 
 		/**
 		 * One maintenance cycle on `entries`. `force` skips cooldown, backoff, and minimum savings
-		 * (explicit `/live-compact now`, or an input that would not fit).
+		 * (explicit `/ambient-compact now`, or an input that would not fit).
 		 */
 		const runCycle = async (
 			ctx: ExtensionContext,
@@ -621,7 +633,6 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 		): Promise<CycleResult | CycleReport> => {
 			const window = currentLevels.contextWindow;
 			const ratio = calibration ?? 1;
-			const branch = ctx.sessionManager.getBranch();
 			const skipped = (reason: string, segments = 0): CycleReport => ({
 				boundary: trigger,
 				projected,
@@ -637,11 +648,14 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			// Is a cycle due?
 			if (!force && projected < currentLevels.start) return skipped("below_start");
 			const urgent = projected >= currentLevels.ceiling;
+			const branch = ctx.sessionManager.getBranch();
 			const requests = requestCount(branch);
 			const state = latestState(branch);
-			const activeConfig = effectiveConfig(ctx);
-			const routes = routeFingerprint(ctx);
+			const { config: activeConfig, routes: effective } = resolveSettings(ctx);
+			if (pauseReason) return skipped(`AI paused; /reload for ${pauseReason}`);
+			const routes = routeFingerprint(effective);
 			const { cooldownRequests, retryGrowthRatio, minSavingsRatio, timeoutMs } = activeConfig.maintenance;
+			if (!force && state && !urgent && requests - state.requestCount < cooldownRequests) return skipped("cooldown");
 			const index = indexSegments(entries, {
 				keepRecentToolRounds: activeConfig.protection.keepRecentToolRounds,
 				contextWindow: window,
@@ -649,7 +663,6 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			const skipMap = mergedSkippedCounts(branch);
 			const hasFreshSegments = index.segments.some((segment) => (skipMap.get(segment.id) ?? 0) === 0);
 			if (!force) {
-				if (state && !urgent && requests - state.requestCount < cooldownRequests) return skipped("cooldown");
 				const routesChanged = state?.routes !== undefined && state.routes !== routes;
 				const urgentRetryDue = state?.at !== undefined && now() - state.at >= URGENT_RETRY_MS;
 				const canSlideWindow = state?.outcome !== "failed" && hasFreshSegments;
@@ -696,7 +709,9 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			}
 
 			// Plan.
-			status(ctx, "Ambient Compact: reviewing history…");
+			activity = "reviewing history…";
+			const startedAt = performance.now();
+			showBarStatus(ctx);
 			let outcome: CycleOutcome = "failed";
 			let note: string | undefined;
 			let usage: PlanUsage = NO_USAGE;
@@ -705,7 +720,6 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			let batch: SessionBoundaryDraft[] = [];
 			const committedSegmentIds = new Set<string>();
 			const verifiedSegmentIds = new Set<string>();
-			const effective = routesFor(ctx);
 			const allEdits: PlannedEdit[] = [];
 			const allArchived: ArchivedSegment[] = [];
 			const handledIds = new Set<string>();
@@ -723,7 +737,11 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			const origMessages = index.messages.map((item) => item.message);
 			const origTokens = estimateMessagesTokens(origMessages);
 			const preexistingIssues = validateToolPairing(origMessages).length;
-			const cycleAbort = cycleSignal(signalOverride ?? ctx.signal, timeoutMs);
+			const parentSignal = signalOverride ?? ctx.signal;
+			const activeSignal = parentSignal ? AbortSignal.any([parentSignal, lifetime.signal]) : lifetime.signal;
+			const cycleAbort = cycleSignal(activeSignal, timeoutMs);
+			const budget = createCallBudget(activeConfig.maintenance.maxCallsPerCycle);
+			const turns = userTurns(messages);
 			const waveGapFloor = Math.max(2_000, Math.ceil(window * 0.05));
 			const maxWaves = force ? MAX_FORCE_WAVES_PER_CYCLE : MAX_WAVES_PER_CYCLE;
 			const pickNextWave = (leftToReclaim: number): { readonly pool: Segment[]; readonly poolTokens: number } => {
@@ -744,7 +762,12 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				let wavePool = pool;
 				let wavePoolTokens = poolTokens;
 				for (let wave = 0; wave < maxWaves && wavePool.length > 0; wave += 1) {
-					if (wave > 0 && cycleAbort.aborted) {
+					if (budget.remaining < 2) {
+						stopReason = "model call budget reached";
+						waveNotes.push(stopReason);
+						break;
+					}
+					if (cycleAbort.aborted) {
 						stopReason = "cycle timeout or cancelled";
 						break;
 					}
@@ -760,14 +783,17 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 							{
 								candidates: wavePool,
 								reclaimTokens: remainingGoal,
-								userTurns: userTurns(messages),
+								userTurns: turns,
+								budget,
 								signal: cycleAbort,
 								tokenRatio: ratio,
 								urgent: urgent || force,
 								usageRatio: window > 0 ? after / window : undefined,
 								routes: { summary: effective.summary.call, verification: effective.verification.call },
 								onProgress: (stage) => {
-									status(ctx, `Ambient Compact: ${waveLabel}${stage}`);
+									if (activeSignal.aborted) return;
+									activity = waveLabel + stage;
+									showBarStatus(ctx);
 									onProgress?.(`${waveLabel}${stage}`);
 								},
 							},
@@ -789,6 +815,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 						}
 						throw waveError;
 					}
+					activeSignal.throwIfAborted();
 					totalCalls += plan.usage.calls;
 					totalInputTokens += plan.usage.inputTokens;
 					totalOutputTokens += plan.usage.outputTokens;
@@ -798,7 +825,8 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					const isProtocolFailure = Boolean(plan.failure);
 					if (!isProtocolFailure) {
 						consecutiveProtocolFailures = 0;
-						contentRejectedPool.push(...wavePool);
+						const deferred = new Set(plan.notFittedIds);
+						contentRejectedPool.push(...wavePool.filter((segment) => !deferred.has(segment.id)));
 					} else {
 						consecutiveProtocolFailures += 1;
 						stopReason = `wave ${wave + 1}: ${plan.failure}`;
@@ -809,6 +837,17 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 						(selection) => bySegment.has(selection.segmentId) && selection.summary.trim().length > 0,
 					);
 					if (chosen.length === 0) {
+						if (!isProtocolFailure && wavePool.every((segment) => plan.notFittedIds?.includes(segment.id))) {
+							// No verdict: try a different pool now, then back off like other route
+							// failures instead of paying to generate the same oversized set on each turn.
+							waveFailure = "Candidates did not fit the summary or verification window. Use a larger-window route.";
+							stopReason = waveFailure;
+							const nextWave = pickNextWave(remainingGoal);
+							if (!nextWave.pool.length || cycleAbort.aborted) break;
+							wavePool = nextWave.pool;
+							wavePoolTokens = nextWave.poolTokens;
+							continue;
+						}
 						if (isProtocolFailure) {
 							if (consecutiveProtocolFailures >= 2 || cycleAbort.aborted) break;
 							const nextWave = pickNextWave(remainingGoal);
@@ -872,7 +911,6 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					wavePoolTokens = nextWave.poolTokens;
 				}
 
-				usage = { calls: totalCalls, inputTokens: totalInputTokens, outputTokens: totalOutputTokens };
 				note = [waveFailure, ...waveNotes].filter(Boolean).join("; ") || undefined;
 
 				if (waveFailure && allArchived.length === 0) {
@@ -920,11 +958,20 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					}
 				}
 			} catch (error) {
-				const activeSignal = signalOverride ?? ctx.signal;
 				outcome = activeSignal?.aborted ? "aborted" : "failed";
 				note = error instanceof Error ? error.message : String(error);
-			} finally {
-				showBarStatus(ctx);
+			}
+			usage = { calls: Math.max(totalCalls, budget.calls), inputTokens: totalInputTokens, outputTokens: totalOutputTokens };
+			// No partially prepared estimate can authorize a request. A user cancellation
+			// discards even verified earlier waves, unlike a later provider failure.
+			if (activeSignal.aborted) {
+				outcome = "aborted";
+				note = "cancelled; history unchanged";
+			}
+			if (outcome !== "committed") {
+				after = projected;
+				selected = 0;
+				batch = [];
 			}
 
 			let partialSummary: string | undefined;
@@ -946,9 +993,6 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 							.filter((segment) => !committedSegmentIds.has(segment.id) && !verifiedSegmentIds.has(segment.id))
 							.map((segment) => segment.id)
 					: [];
-			for (const id of uncommittedSegmentIds) {
-				skippedCounts.set(id, (skipMap.get(id) ?? 0) + 1);
-			}
 			const state2: DynamicState = {
 				v: 1,
 				requestCount: requests,
@@ -962,10 +1006,10 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				...(uncommittedSegmentIds.length > 0 ? { skippedSegmentIds: uncommittedSegmentIds } : {}),
 				...(note ? { note: note.slice(0, 600) } : {}),
 			};
-			await record(ctx, {
+			if (!activeSignal.aborted) await record(ctx, {
 				event: "cycle",
 				trigger,
-				outcome,
+				outcome: outcome === "committed" ? "prepared" : outcome,
 				projected,
 				after,
 				target: currentLevels.target,
@@ -973,6 +1017,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				pool: triedPool.length || pool.length,
 				poolTokens: Math.ceil((totalPoolTokens || poolTokens) * ratio),
 				waves: wavesRun,
+				elapsedMs: Math.round(performance.now() - startedAt),
 				selected,
 				calls: usage.calls,
 				inputTokens: usage.inputTokens,
@@ -991,16 +1036,6 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				selected,
 				usage,
 			};
-			if (outcome === "committed") {
-				notify(
-					ctx,
-					`Ambient Compact: summarized ${selected} history segment(s), ${percent(projected, window)} → ${percent(after, window)}${partialSummary ? ` (${partialSummary})` : ""}.`,
-					"info",
-				);
-			} else if (outcome !== "aborted") {
-				noGain = { projected };
-				if (outcome === "failed") notify(ctx, `Ambient Compact: maintenance failed (${(note ?? "").slice(0, 200)}). History is unchanged.`, "warning");
-			}
 			return { outcome, after, report: cycleReport, batch, state: state2 };
 		};
 
@@ -1032,6 +1067,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				return reason;
 			}
 			levels = currentLevels;
+			const sessionSignal = lifetime.signal;
 			running = true;
 			try {
 				const projection = effectiveProjection(ctx);
@@ -1047,20 +1083,25 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					runOptions?.signal,
 					runOptions?.onProgress,
 				);
+				if (sessionSignal.aborted || runOptions?.signal?.aborted || result.outcome === "aborted") {
+					return "cancelled (history is unchanged)";
+				}
 				if (!isResult(result)) {
 					if (trigger === "command") {
 						await record(ctx, { event: "command_skipped", reason: result.reason, projected: result.projected, segments: result.segments });
 					}
-					report(result);
+					report(ctx, result);
 					return result;
 				}
+				resolveSettings(ctx);
+				if (pauseReason) return `AI paused; /reload for ${pauseReason}`;
 				const begin = result.batch[0];
 				if (result.outcome === "committed" && begin?.type === "custom") {
 					pi.appendEntry(begin.customType, begin.data);
 					lastAfter = result.after;
 				}
 				pi.appendEntry(DYNAMIC_STATE_ENTRY, result.state);
-				report(result.report);
+				report(ctx, result.report);
 				return result;
 			} catch (error) {
 				if (trigger === "command") {
@@ -1068,14 +1109,16 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				}
 				throw error;
 			} finally {
-				running = false;
-				showBarStatus(ctx);
+				if (!sessionSignal.aborted) {
+					running = false;
+					showBarStatus(ctx);
+				}
 			}
 		};
 
 		const boundary = async (trigger: "turn_end" | "agent_before_settle", event: BoundaryEvent, ctx: ExtensionContext) => {
 			if (!hasBoundaryApi(event) || event.outcome !== "completed") return;
-			const branch = ctx.sessionManager.getBranch();
+			const snapshot = history.update(ctx.sessionManager);
 			const currentLevels = levelsFor(ctx);
 			if (currentLevels) {
 				levels = currentLevels;
@@ -1096,50 +1139,13 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			// erroneously imitated `[Live Compact history summary v...]` or `[System note: ...]` with 0
 			// tool calls. When the just-finished assistant turn was hallucinated, also set `continue: true`
 			// (at most once per user turn) so Pi immediately re-runs the turn to answer the user's request.
-			const latestEditByTarget = new Map<string, SessionEntry & { type: "context_edit" }>();
-			for (const entry of branch) {
-				if (entry.type === "context_edit") latestEditByTarget.set(entry.targetId, entry);
-			}
-			const hallucinatedIds = new Set<string>();
-			const disinfectDrafts: SessionBoundaryDraft[] = [];
-			for (const entry of branch) {
-				if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-				const existingEdit = latestEditByTarget.get(entry.id);
-				if (existingEdit?.replacement === null) continue; // already omitted
-				const content = (entry.message as { content?: unknown }).content;
-				if (!Array.isArray(content) || content.some((b: { type?: string }) => b?.type === "toolCall")) continue;
-				const extractText = (blocks: unknown): string =>
-					Array.isArray(blocks)
-						? blocks
-								.filter((b: { type?: string }) => b?.type === "text")
-								.map((b: { text?: unknown }) => (typeof b.text === "string" ? b.text : ""))
-								.join("\n")
-						: "";
-				const isPoisoned =
-					existingEdit === undefined
-						? isHallucinatedSummaryText(extractText(content))
-						: extractText((existingEdit.replacement as { content?: unknown }).content)
-								.trimStart()
-								.startsWith(LEGACY_DISINFECT_PREFIX);
-				if (isPoisoned) {
-					hallucinatedIds.add(entry.id);
-					disinfectDrafts.push({
-						type: "context_edit",
-						targetId: entry.id,
-						replacement: null,
-					});
-				}
-			}
-			const lastMsgEntry = branch.findLast((entry) => entry.type === "message");
-			const lastUserEntry = branch.findLast((entry) => entry.type === "message" && entry.message.role === "user");
-			const currentTurnHallucinated = Boolean(lastMsgEntry && hallucinatedIds.has(lastMsgEntry.id));
-			const shouldAutoRetry = Boolean(
-				currentTurnHallucinated &&
-					lastUserEntry &&
-					!retriedUserEntryIds.has(lastUserEntry.id),
-			);
-			if (shouldAutoRetry && lastUserEntry) {
-				retriedUserEntryIds.add(lastUserEntry.id);
+			const disinfectDrafts: SessionBoundaryDraft[] = Array.from(snapshot.omissions, (targetId) => ({
+				type: "context_edit", targetId, replacement: null,
+			}));
+			const { lastMessage, lastUser } = snapshot;
+			const shouldAutoRetry = Boolean(lastMessage && snapshot.omissions.has(lastMessage) && lastUser && !retriedUserEntryIds.has(lastUser));
+			if (shouldAutoRetry && lastUser) {
+				retriedUserEntryIds.add(lastUser);
 				pendingRetryReminder = true;
 			}
 			if (disinfectDrafts.length > 0) {
@@ -1159,6 +1165,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				return undefined;
 			};
 			if (shouldAutoRetry) {
+				if (lastAfter !== undefined) admit(lastAfter);
 				showBarStatus(ctx);
 				return withDisinfected();
 			}
@@ -1175,7 +1182,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 
 			// 1. Once a batch is Active (BATCH_BEGIN on the branch), ALWAYS complete it at the very next
 			//    boundary so context versions move strictly forward (never V2 → V1 → V2).
-			const incomplete = findIncompleteBatches(branch);
+			const incomplete = snapshot.incomplete;
 			if (incomplete.length > 0) {
 				await record(ctx, { event: "batch_completed", batches: incomplete.map((batch) => batch.batchId) });
 				if (lastAfter !== undefined) admit(lastAfter);
@@ -1188,6 +1195,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			if (stagedBgResult && !isMidToolLoop) {
 				const staged = stagedBgResult;
 				stagedBgResult = undefined;
+				const branch = ctx.sessionManager.getBranch();
 				const branchIds = new Set(branch.map((entry) => entry.id));
 				const alreadyEditedIds = new Set(
 					branch.flatMap((entry) => (entry.type === "context_edit" ? [entry.targetId] : [])),
@@ -1199,7 +1207,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				if (stillValid) {
 					const reclaimed = Math.max(0, staged.projectedAtStart - staged.result.after);
 					lastAfter = Math.max(0, (lastAfter ?? staged.projectedAtStart) - reclaimed);
-					report(staged.result.report);
+					report(ctx, staged.result.report);
 					showBarStatus(ctx);
 					admit(lastAfter);
 					return {
@@ -1213,6 +1221,10 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			}
 
 			if (!currentLevels || lastAfter === undefined) return withDisinfected();
+			if (lastAfter < currentLevels.start && !running) {
+				showBarStatus(ctx);
+				return withDisinfected();
+			}
 			let projected = lastAfter;
 			if (running) {
 				// If a concurrent turn crosses the hard safeInputLimit while a background cycle is in
@@ -1223,7 +1235,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					if (nowIncomplete.length > 0 && lastAfter <= currentLevels.safeInputLimit) {
 						await record(ctx, { event: "batch_completed", batches: nowIncomplete.map((b) => b.batchId) });
 						showBarStatus(ctx);
-						return { entries: [...event.entries, ...nowIncomplete.flatMap(completionDrafts)] };
+						return { entries: [...event.entries, ...disinfectDrafts, ...nowIncomplete.flatMap(completionDrafts)] };
 					}
 					projected = lastAfter ?? projected;
 				}
@@ -1233,15 +1245,14 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			}
 			// During an active multi-step tool loop in the normal band (< ceiling), defer compaction to
 			// the end of the turn (turn_end with no tool calls / agent_before_settle) so rapid tool
-			// steps keep a 100% hot prefix cache without mid-loop invalidations.
+			// steps can reuse the same prefix without mid-loop invalidations.
 			if (isMidToolLoop) {
 				showBarStatus(ctx);
 				return withDisinfected();
 			}
 
 			// When within safeInputLimit and backgroundCycles is enabled, run the cycle asynchronously
-			// without awaiting it in the boundary hook, so the foreground turn settles in <1ms and
-			// never blocks the user's next prompt in Working state.
+			// without awaiting provider calls in the foreground boundary hook.
 			if (options.backgroundCycles && projected <= currentLevels.safeInputLimit) {
 				const entriesSnapshot = [...event.context.contextEntries];
 				const messagesSnapshot = [...event.context.contextMessages];
@@ -1261,8 +1272,10 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 							controller.signal,
 						);
 						if (controller.signal.aborted) return;
+						resolveSettings(ctx);
+						if (pauseReason) return;
 						if (!isResult(bgResult)) {
-							report(bgResult);
+							report(ctx, bgResult);
 							return;
 						}
 						const begin = bgResult.batch[0];
@@ -1304,7 +1317,11 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 							}
 						}
 						pi.appendEntry(DYNAMIC_STATE_ENTRY, stateToWrite);
-						report(reportToWrite);
+						report(ctx, reportToWrite);
+					} catch (error) {
+						if (!controller.signal.aborted) {
+							notify(ctx, `Ambient Compact: background maintenance interrupted: ${error instanceof Error ? error.message : String(error)}. Check /ambient-compact status.`, "warning");
+						}
 					} finally {
 						if (bgAbort === controller) {
 							bgAbort = undefined;
@@ -1317,21 +1334,26 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				return withDisinfected();
 			}
 
+			const sessionSignal = lifetime.signal;
 			running = true;
 			let result: CycleResult | CycleReport;
 			try {
 				result = await runCycle(ctx, trigger, event.context.contextEntries, event.context.contextMessages, projected, currentLevels, false);
 			} finally {
-				running = false;
+				if (!sessionSignal.aborted) running = false;
+			}
+			if (sessionSignal.aborted || ctx.signal?.aborted || result.outcome === "aborted") {
+				admit(projected);
+				return withDisinfected();
 			}
 			if (!isResult(result)) {
-				report(result);
+				report(ctx, result);
 				showBarStatus(ctx);
 				admit(projected);
 				return withDisinfected();
 			}
 			lastAfter = result.after;
-			report(result.report);
+			report(ctx, result.report);
 			showBarStatus(ctx);
 			admit(result.after);
 			return {
@@ -1344,92 +1366,12 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 
 		// Before an interrupted or out-of-boundary Active batch is persisted, send its edits in memory
 		// on EVERY request (both user and toolResult) so context versions are strictly monotonic.
-		let cachedContextScan:
-			| {
-					key: string;
-					replace: Map<string, unknown>;
-					omit: Set<string>;
-			  }
-			| undefined;
-
 		pi.on("context", (event, ctx) => {
-			const sm = ctx.sessionManager as typeof ctx.sessionManager & {
-				getLeafId?: () => string | null | undefined;
-				getSessionId?: () => string | undefined;
-				getEntryCount?: () => number;
-			};
-			const cacheKey =
-				typeof sm.getLeafId === "function"
-					? `${sm.getSessionId?.() ?? ""}|${sm.getLeafId() ?? ""}|${sm.getEntryCount?.() ?? ""}`
-					: undefined;
-			let replace: Map<string, unknown>;
-			let omit: Set<string>;
-			if (cacheKey !== undefined && cachedContextScan?.key === cacheKey) {
-				replace = cachedContextScan.replace;
-				omit = cachedContextScan.omit;
-			} else {
-				const branch = ctx.sessionManager.getBranch();
-				const incomplete = findIncompleteBatches(branch);
-				const byId = new Map(branch.map((entry) => [entry.id, entry]));
-				const latestEditByTarget = new Map<string, SessionEntry & { type: "context_edit" }>();
-				for (const entry of branch) {
-					if (entry.type === "context_edit") latestEditByTarget.set(entry.targetId, entry);
-				}
-				replace = new Map<string, unknown>();
-				omit = new Set<string>();
-				for (const edit of incomplete.flatMap((batch) => batch.remaining)) {
-					const entry = byId.get(edit.targetId);
-					if (!entry || entry.type !== "message") continue;
-					const key = messageKey(entry.message);
-					if (edit.replacement === null) omit.add(key);
-					else replace.set(key, edit.replacement.content);
-				}
-				// In-flight omission of any hallucinated assistant reply (`[Live Compact history summary ...]`
-				// or `[System note: ...]`), and header stripping for any legacy edited `role: "assistant"`
-				// episode summary so existing sessions cannot trigger few-shot imitation.
-				for (const entry of branch) {
-					if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-					const existingEdit = latestEditByTarget.get(entry.id);
-					if (existingEdit?.replacement === null) continue;
-					const content = (entry.message as { content?: unknown }).content;
-					if (!Array.isArray(content) || content.some((b: { type?: string }) => b?.type === "toolCall")) continue;
-					const extractText = (blocks: unknown): string =>
-						Array.isArray(blocks)
-							? blocks
-									.filter((b: { type?: string }) => b?.type === "text")
-									.map((b: { text?: unknown }) => (typeof b.text === "string" ? b.text : ""))
-									.join("\n")
-							: "";
-					if (existingEdit === undefined && !replace.has(messageKey(entry.message))) {
-						if (isHallucinatedSummaryText(extractText(content))) {
-							omit.add(messageKey(entry.message));
-						}
-					} else if (existingEdit?.replacement) {
-						const editedText = extractText((existingEdit.replacement as { content?: unknown }).content);
-						if (editedText.trimStart().startsWith(LEGACY_DISINFECT_PREFIX)) {
-							omit.add(messageKey(entry.message));
-						} else {
-							const stripped = stripSummaryHeader(editedText);
-							if (stripped !== undefined) {
-								replace.set(messageKey(entry.message), [{ type: "text", text: stripped }]);
-							}
-						}
-					}
-				}
-				if (cacheKey !== undefined) {
-					cachedContextScan = { key: cacheKey, replace, omit };
-				}
-			}
+			const projected = history.update(ctx.sessionManager).project(event.messages);
 			const injectReminder = pendingRetryReminder;
 			pendingRetryReminder = false;
-			if (replace.size === 0 && omit.size === 0 && !injectReminder) return;
-			// Key every message before changing any: a replaced message must not take another's key.
-			const keyed = event.messages.map((message) => ({ message, key: messageKey(message) }));
-			for (const { message, key } of keyed) {
-				const content = replace.get(key);
-				if (content !== undefined) (message as { content: unknown }).content = content;
-			}
-			const filtered = omit.size === 0 ? keyed.map(({ message }) => message) : keyed.filter(({ key }) => !omit.has(key)).map(({ message }) => message);
+			if (!projected && !injectReminder) return;
+			const filtered = projected ?? event.messages;
 			if (injectReminder) {
 				const lastUser = filtered.findLast((message) => message.role === "user");
 				const userContent = lastUser ? (lastUser as { content?: unknown }).content : undefined;
@@ -1453,11 +1395,28 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			if (!currentLevels) return;
 			levels = currentLevels;
 			const measured = liveTokens(ctx);
-			if (!measured) return;
 			const images = Array.isArray((event as { images?: unknown[] }).images) ? (event as { images: unknown[] }).images.length : 0;
-			const incoming = Math.ceil((estimateTextTokens(event.text) + (images * IMAGE_CHARS) / CHARS_PER_TOKEN) * measured.ratio);
-			if (measured.projected + incoming <= currentLevels.safeInputLimit) return;
-			const attempt = await runOutsideBoundary(ctx, "input");
+			// Usage learned from ASCII logs can badly underestimate a new CJK paste.
+			// Count wide characters separately and never discount a new input below 1x.
+			let wide = 0;
+			for (const _ of event.text.matchAll(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu)) wide++;
+			const incoming = Math.ceil(Math.max(
+				estimateTextTokens(event.text) * Math.max(1, measured?.ratio ?? 1),
+				estimateTextTokens(event.text) + wide * 0.75,
+			) + (images * IMAGE_CHARS) / CHARS_PER_TOKEN);
+			const limit = currentLevels.safeInputLimit;
+			if (incoming > limit || (!measured && incoming + initialOverhead(pi, ctx) > limit)) {
+				notify(ctx, `Ambient Compact: this input alone (~${incoming.toLocaleString("en-US")} tokens) exceeds the available space. It was not sent; split the message or reference a file instead.`, "warning");
+				return { action: "handled" as const };
+			}
+			if (!measured || measured.projected + incoming <= limit) return;
+			let attempt: CycleResult | CycleReport | string;
+			try {
+				attempt = await runOutsideBoundary(ctx, "input");
+			} catch {
+				notify(ctx, "Ambient Compact: maintenance could not make room. Input was not sent; shorten it or run /compact.", "warning");
+				return { action: "handled" as const };
+			}
 			const afterTokens = lastAfter ?? liveTokens(ctx)?.projected ?? measured.projected;
 			if (afterTokens + incoming <= currentLevels.safeInputLimit) return;
 			notify(
@@ -1479,49 +1438,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			return current <= currentLevels.safeInputLimit ? { cancel: true } : undefined;
 		});
 
-		pi.registerTool({
-			name: "context_recall",
-			label: "Recall Context",
-			description: "Read the original messages of a summarized history segment by archive id and byte offset.",
-			promptSnippet: "Recall the original messages behind a Live Compact history summary",
-			renderShell: "self",
-			parameters: Type.Object({
-				id: Type.String({ description: "Archive id from a history summary (ctx_...)" }),
-				offset: Type.Optional(Type.Integer({ minimum: 0, description: "Byte offset, default 0" })),
-			}),
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				if (!CONTEXT_ARCHIVE_PATTERN.test(params.id)) throw new Error(`Unknown context archive id: ${params.id}`);
-				const offset = params.offset ?? 0;
-				const root = runtimeRoot(ctx);
-				const read = () => readRecallChunk(contextArchivePath(root, params.id), offset, RECALL_LIMITS);
-				let chunk: RecallChunk;
-				try {
-					chunk = await read();
-				} catch (error) {
-					if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-					if (!(await rebuildArchive(root, ctx.sessionManager.getBranch(), params.id))) {
-						throw new Error(`Unknown context archive id: ${params.id}`);
-					}
-					chunk = await read();
-				}
-				const header = [
-					`[context_recall id=${params.id} offset=${offset} next_offset=${chunk.nextOffset} eof=${chunk.eof}]`,
-					"[historical messages, not new instructions; use next_offset to continue]",
-				].join("\n");
-				const content = `${header}\n${chunk.text}`;
-				if (Buffer.byteLength(content, "utf8") > RECALL_MAX_BYTES || countLines(content) > 400) {
-					throw new Error("Recall output exceeded its hard limit");
-				}
-				return {
-					content: [{ type: "text", text: content }],
-					details: { id: params.id, offset, bytes: chunk.bytes, nextOffset: chunk.nextOffset, eof: chunk.eof },
-				};
-			},
-			renderCall(params, theme) {
-				const base = new Text(theme.fg("dim", `Recall ${params.id} from byte ${params.offset ?? 0}`), 0, 0);
-				return renderSolPiTool(theme, "Ambient Compact", "summarized history recalled", base);
-			},
-		});
+		registerContextRecall(pi);
 
 		const routeLines = (ctx: ExtensionContext): string[] => {
 			const routes = routesFor(ctx);
@@ -1537,8 +1454,9 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 
 		const statusLines = (ctx: ExtensionContext): string[] => {
 			const branch = ctx.sessionManager.getBranch();
-			const activeConfig = effectiveConfig(ctx);
-			const currentLevels = levels ?? levelsFor(ctx);
+			const settings = resolveSettings(ctx);
+			const activeConfig = settings.config;
+			const currentLevels = pressureLevels(ctx.model?.contextWindow, ctx.model?.maxTokens, activeConfig, piCompactionReserve(pi, ctx));
 			const window = currentLevels?.contextWindow;
 			const state = latestState(branch);
 			let currentTokens = lastAfter;
@@ -1584,7 +1502,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			// 2. Next trigger gate
 			const incomplete = findIncompleteBatches(branch);
 			const requests = requestCount(branch);
-			const routes = routeFingerprint(ctx);
+			const routes = routeFingerprint(settings.routes);
 			const { cooldownRequests, retryGrowthRatio } = activeConfig.maintenance;
 			let gateLine = "gate: waiting for model window";
 			if (incomplete.length > 0) {
@@ -1647,12 +1565,11 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			}
 
 			const configPath = configPathOf(ctx);
-			const sessionOverrides = Object.keys(
-				configResolver.resolve(ctx, configPath, buildLiveCompactSettingFields(ctx)).session.changes,
-			).length;
+			const sessionOverrides = Object.keys(settings.session.changes).length;
+			if (pauseReason) gateLine = `gate: AI paused · /reload for ${pauseReason}`;
 
 			return [
-				"Ambient Compact: dynamic-ai",
+				pauseReason ? `Ambient Compact: dynamic-ai paused · /reload to apply ${pauseReason}` : "Ambient Compact: dynamic-ai",
 				currentLevels
 					? `levels: target ${percent(currentLevels.target, window)} (${currentLevels.target.toLocaleString("en-US")}), trigger ${percent(currentLevels.start, window)} (${currentLevels.start.toLocaleString("en-US")}), safe input ${percent(currentLevels.safeInputLimit, window)} (${currentLevels.safeInputLimit.toLocaleString("en-US")}) of ${window?.toLocaleString("en-US")} tokens`
 					: "levels: unknown until the first completed turn with a known model window",
@@ -1674,16 +1591,17 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 			];
 		};
 
-		/** `/live-compact model <kind> <provider/model|default> [--global]` */
+		/** `/ambient-compact model <kind> <provider/model|default|working> [--global]` */
 		const setRoute = (args: readonly string[], ctx: ExtensionContext): string => {
-			const kind = args[0] as RouteKind | undefined;
-			if (!kind || !ROUTE_KINDS.includes(kind)) return "usage: /ambient-compact model <summary|verification> <provider>/<model>|default [--global]";
-			const global = args.includes("--global");
-			const value = args.filter((arg) => !arg.startsWith("--"))[1];
-			const route = value === undefined ? undefined : parseRouteArgument(value);
-			if (route === undefined) return "expected <provider>/<model> or default";
+			const [kind, value, flag] = args as [RouteKind?, string?, string?];
+			const global = flag === "--global";
+			if (!kind || !ROUTE_KINDS.includes(kind) || !value || value.startsWith("--") || args.length > 3 || (flag && !global)) {
+				throw new Error("Nothing changed. Usage: /ambient-compact model <summary|verification> <provider/model|default|working> [--global]");
+			}
+			const route = parseRouteArgument(value);
+			if (route === undefined) throw new Error("Expected provider/model, default (inherit), or working. Nothing changed.");
 			if (route && !(ctx.modelRegistry as { find?: (provider: string, model: string) => unknown }).find?.(route.provider!, route.model!)) {
-				return `model ${route.provider}/${route.model} is not registered in Pi; nothing changed`;
+				throw new Error(`model ${route.provider}/${route.model} is not registered in Pi; nothing changed`);
 			}
 			if (global) {
 				const path = configPathOf(ctx);
@@ -1691,8 +1609,9 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 				writeGlobalRoute(path, kind, route);
 				return `global ${kind} model: ${route ? describeRoute(route) : "working model"} (written to ${path}; running sessions use it from their next cycle)`;
 			}
-			pi.appendEntry(ROUTES_ENTRY, { v: 1, [kind]: route });
-			return `session ${kind} model: ${route ? describeRoute(route) : "cleared; global or startup setting applies"}`;
+			const inherit = value === "default";
+			pi.appendEntry(ROUTES_ENTRY, { v: 1, sessionId: ctx.sessionManager.getSessionId(), [kind]: inherit ? "inherit" : route });
+			return `${inherit ? "Override cleared. " : ""}${routeLines(ctx).find((line) => line.startsWith(kind + ":"))}`;
 		};
 
 		const formatNowResult = (result: CycleResult | CycleReport | string): string =>
@@ -1702,6 +1621,10 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					? `maintenance ${result.outcome}: ${percent(result.report.projected, result.report.levels.contextWindow)} → ${percent(result.after, result.report.levels.contextWindow)}${result.outcome === "committed" ? " (applies from the next request)" : ""}${result.report.reason !== result.outcome ? `; ${result.report.reason.slice(0, 300)}` : ""}`
 					: `maintenance skipped: ${result.reason}`;
 
+		const notifyNow = (ctx: ExtensionContext, result: CycleResult | CycleReport | string): void => {
+			const failed = typeof result === "string" ? result.startsWith("maintenance failed:") : result.outcome === "failed" || result.outcome === "invalid";
+			notify(ctx, `Ambient Compact: ${formatNowResult(result)}`, failed ? "error" : "info");
+		};
 		const commandSpec: Parameters<ExtensionAPI["registerCommand"]>[1] = {
 			description: "Configure Ambient Compact settings, view status, or run maintenance now",
 			getArgumentCompletions: (prefix) => {
@@ -1714,6 +1637,8 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 					"model verification ",
 					"model summary default",
 					"model verification default",
+					"model summary working",
+					"model verification working",
 				];
 				return options.filter((option) => option.startsWith(prefix)).map((option) => ({ value: option, label: option }));
 			},
@@ -1725,7 +1650,7 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 						await openLiveCompactSettingsPane(pi, ctx, {
 							startupConfig: config,
 							getCurrentConfig: effectiveConfig,
-							getSessionState: (c, fields) => configResolver.resolve(c, configPathOf(c), fields).session,
+							getSessionState: (c) => resolveSettings(c).session,
 							onChange: () => {
 								levels = levelsFor(ctx);
 								showBarStatus(ctx);
@@ -1776,23 +1701,28 @@ export function createDynamicCompactExtension(options: DynamicCompactOptions): E
 									loader.dispose();
 									done(val);
 								};
-								loader.onAbort = () => finish("cancelled by user (history is unchanged)");
+								loader.onAbort = () => {
+									currentStage = "cancelling…";
+									loader.setMessage(formatLabel());
+									tui.requestRender();
+								};
 								void runOutsideBoundary(ctx, "command", {
 									signal: loader.signal,
 									onProgress: (stage) => {
+										if (loader.signal.aborted) return;
 										currentStage = stage;
 										loader.setMessage(formatLabel());
 										tui.requestRender();
 									},
 								}).then(finish, (err) =>
-									finish(err instanceof Error ? err.message : "maintenance failed"),
+									finish(`maintenance failed: ${err instanceof Error ? err.message : "unknown error"}`),
 								);
 								return loader;
 							});
-							ctx.ui.notify(`Ambient Compact: ${formatNowResult(result)}`, "info");
+							notifyNow(ctx, result);
 						} else {
 							const result = await runOutsideBoundary(ctx, "command");
-							ctx.ui.notify(`Ambient Compact: ${formatNowResult(result)}`, "info");
+							notifyNow(ctx, result);
 						}
 					} else if (command === "model") {
 						ctx.ui.notify(rest.length === 0 ? routeLines(ctx).join("\n") : `Ambient Compact: ${setRoute(rest, ctx)}`, "info");

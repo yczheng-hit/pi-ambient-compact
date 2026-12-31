@@ -83,6 +83,11 @@ export function loadSolPiConfig(
 		throw new Error(`Unable to read SoL-Pi config ${path}: ${reason}`);
 	}
 
+	return parseSolPiConfig(parsed, path);
+}
+
+/** Startup, hot reload and saving under the file lock must accept the same document. */
+export function parseSolPiConfig(parsed: unknown, path = "sol-pi.json"): SolPiConfig {
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 		throw new Error(`SoL-Pi config must be a JSON object: ${path}`);
 	}

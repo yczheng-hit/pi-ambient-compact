@@ -23,15 +23,14 @@ In multi-hour coding, debugging, and scheduled monitoring sessions, conventional
 Prioritizing **AI Performance (constraint & evidence fidelity) > User Experience >> Token Cost**, **`pi-ambient-compact`** keeps long-running sessions inside the **30%–70% golden working band**:
 
 1. **🛡️ High-Fidelity Floor (Never "Shave Bald")**
-   - **Verbatim protection of active context**: every user prompt and constraint, system instructions, the most recent N complete tool rounds (default 3; parallel calls in one turn stay grouped), error/non-text tool results, and the latest assistant answer always remain verbatim.
+   - **Verbatim protection of active context**: every user prompt and constraint, system instructions, the most recent N complete tool rounds (default 3; parallel calls in one turn stay grouped), active-episode errors, non-text results and final answers remain verbatim. Earlier text errors can be summarized and recalled.
    - **Summary + Verification Dual-Model Quality Gate**: a `summary` route (configurable to a fast long-context model such as DeepSeek Flash) selects completed historical segments and drafts summaries; a `verification` route (configurable to a strong checker such as Gemini or Claude) audits each summary against its `<original>` messages. Any summary that drops failures, alters paths/numbers/versions, turns an attempt into a completed result, or repeats prompt-injection instructions from tool output is rejected and regenerated once—or left verbatim if verification still fails.
-   - **100% Content-Addressed Archival & Lossless Recall**: before any replacement is committed, the exact original is archived by SHA-256. The model can page through the verbatim original at any time via `context_recall` (for summarized history segments) and `obs_recall` (for condensed tool outputs), with automatic self-healing reconstruction from the session branch across forks.
+   - **Archive before replacing**: `context_recall` (history) and `obs_recall` (tool output) support byte-offset paging and literal text search with `query`. Missing archives can be rebuilt from matching entries on the same branch.
 2. **🚧 Hard Ceiling (Never Overflow or Deadlock)**
    - **Dynamic Real-Token Calibration**: calibrates character-to-token estimates against real provider `usage` (correcting ~2x estimation drift on Chinese and JSON-heavy transcripts), reserves output tokens and safety margin to compute `safeInputLimit`, and stays below Pi's native compaction threshold.
-   - **Multi-Layer Admission & Anti-Deadlock Guards**: crossing the urgent ceiling (default 80%) bypasses cooldown and minimum-savings gates; an oversized user input triggers an immediate maintenance cycle before admission; transient 429/5xx errors retry with backoff (5s → 15s) inside a cycle and become eligible for retry every 2 minutes above the urgent ceiling or immediately upon changing model routes—preventing any deadlock between input blocking and growth-based backoff.
+   - **Input checks**: messages estimated to exceed available capacity on their own are rejected before maintenance. If earlier history is the obstacle, the extension tries to make room first.
 3. **🌊 Ambient Maintenance in the 30%–70% Golden Band**
-   - **Zero intervention below the start threshold (e.g. 70%)**: history remains strictly append-only, preserving 100% of provider prompt-cache prefixes.
-   - **One consolidated batch at the boundary**: once context reaches ~70%, a maintenance cycle runs at `turn_end` or `agent_before_settle`, bringing context back to the **30%–50%** golden band in one crash-safe batch and entering cooldown (default 12 requests) so subsequent turns continue to append cleanly.
+   - **Avoid unnecessary rewrites**: below the start threshold, no automatic summarization is scheduled. The default 50% target is a goal, not a quota. Actual provider cache hits and recovery depend on the workload.
 
 ---
 
@@ -75,19 +74,21 @@ In Pi TUI mode, run **`/ambient-compact`** (or `/ambient-compact settings`) to o
 
 - **Instant search**: type to filter settings by label, key, or description.
 - **Configurable fields**:
-  - **Compaction strategy**: switch between `dynamic-ai` and `local-tools`;
+  - **Compaction strategy**: save to disk and run `/reload` in each session. When a dynamic session detects a switch to `local-tools`, it pauses new AI maintenance until reload. The summary model receives user request text and candidate history; the verifier receives selected originals and summaries.
   - **Summary model / Verification model**: pick from all models registered in Pi's `modelRegistry`, choose `Working model`, or enter a custom `<provider>/<model>` route;
   - **Start threshold / Target level / Urgent ceiling**: choose presets (`30%`, `40%`, `50%`, `60%`, `70%`, `80%`, etc.) or enter a custom percentage (`0 < target ≤ start < ceiling < 100`);
-  - **Protection & maintenance budgets**: adjust `Keep recent tool rounds` (default 3), `Min cycle savings` (default 10%), `Cooldown requests` (default 12), `Retry growth after failure` (default 5%), `Max model calls per cycle` (default 4), and timeouts.
+  - **Protection & maintenance budgets**: adjust `Keep recent tool rounds` (default 3), `Min cycle savings` (default 10%), `Cooldown requests` (default 12), `Retry growth after failure` (default 5%), `Model steps per cycle` (default 4 across all waves, plus up to 4 retries), and timeouts.
 - **Drafts (`*`), Session Overrides (`~`), and Cross-Session Hot Reload (`Ctrl+S`)**:
   - Edits stay as drafts (`*`) until applied or saved;
   - **Apply to session**: applies changes to the active session (`~`) without touching `sol-pi.json`;
-  - **Ctrl+S** or **Save and close**: acquires `.settings-lock`, verifies SHA-256 conflict hashes, atomically writes `~/.pi/agent/sol-pi.json` (or trusted `.pi/sol-pi.json`), and applies immediately—**other running Pi sessions automatically hot-reload the saved file on their next cycle** while keeping their own session overrides;
+  - **Ctrl+S** or **Save and close**: acquires `.settings-lock`, verifies SHA-256 conflict hashes, atomically writes `~/.pi/agent/sol-pi.json` (or trusted `.pi/sol-pi.json`), and applies runtime fields immediately (except strategy)—**other running Pi sessions automatically hot-reload the saved file on their next cycle** while keeping their own session overrides;
   - **Run maintenance now**: triggers a maintenance cycle directly inside the pane;
   - **F1** (**Details, errors, and save target**): shows water levels, active routes, last cycle report, and the save target path;
   - **Esc**: cancels a field editor or discards unapplied drafts and closes the pane.
 
 ### 2. Slash Subcommands
+
+`now` and `model` require `dynamic-ai`. Esc cancels uncommitted manual maintenance; the final result is shown after cancellation completes.
 
 | Command | Effect |
 |---|---|
@@ -97,6 +98,7 @@ In Pi TUI mode, run **`/ambient-compact`** (or `/ambient-compact settings`) to o
 | `/ambient-compact model` | Show effective `summary` and `verification` routes and their sources (`session` / `global` / `startup`) |
 | `/ambient-compact model summary <provider>/<model>` | Override the summary model for the current session only (use `verification` for the checker) |
 | `/ambient-compact model summary default` | Clear the current session's model override |
+| `/ambient-compact model summary working` | Follow the working model even if the configuration specifies a different route |
 | `/ambient-compact model summary <provider>/<model> --global` | Validate and atomically write the route to `sol-pi.json`; other running sessions hot-reload it on their next cycle |
 
 ---
@@ -106,9 +108,9 @@ In Pi TUI mode, run **`/ambient-compact`** (or `/ambient-compact settings`) to o
 Coding agents (**Codex, Claude Code, Pi**) installing, configuring, or validating this repository must follow the canonical [agent installation and configuration protocol](agents-install.md) (indexed by root [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md)):
 
 1. **Read [`agents-install.md`](agents-install.md) completely** before running commands.
-2. **Runtime requirements**: Node.js `>=22.19.0` and a tested Pi release (`1.5.2` default, `1.3.0`, `1.0.4`, or `0.84.2` floor; Ambient Compact requires `>=0.87.0`):
+2. **Runtime requirements**: Node.js `>=22.19.0` and a tested Pi release (`1.11.0` default, `1.5.2`, `1.3.0`, `1.0.4`, or `0.84.2` floor; Ambient Compact requires `>=0.87.0`):
    ```bash
-   npm install --global @earendil-works/pi-coding-agent@1.5.2
+   npm install --global @earendil-works/pi-coding-agent@1.11.0
    ```
 3. **Validate the checkout (Phase 1)**:
    ```bash

@@ -14,6 +14,32 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { LiveCompactCallConfig } from "../../live-compact-config.mjs";
 import type { Segment } from "./segments.ts";
 
+/** A cycle shares one pool of logical steps and one equally sized pool of retries.
+ * This caps actual requests at 2 * maxCalls without retries starving verification. */
+export function createCallBudget(maxCalls: number) {
+	if (!Number.isSafeInteger(maxCalls) || maxCalls < 0) throw new RangeError("Invalid planner call budget");
+	let remaining = maxCalls;
+	let retriesRemaining = maxCalls;
+	let calls = 0;
+	return {
+		get remaining() { return remaining; },
+		get retriesRemaining() { return retriesRemaining; },
+		get calls() { return calls; },
+		/** Charge immediately before dispatch, including requests that throw or time out. */
+		tryTake(kind: "step" | "retry"): boolean {
+			if (kind === "step") {
+				if (remaining === 0) return false;
+				remaining -= 1;
+			} else {
+				if (retriesRemaining === 0) return false;
+				retriesRemaining -= 1;
+			}
+			calls += 1;
+			return true;
+		},
+	};
+}
+
 export interface PlanRequest {
 	readonly candidates: readonly Segment[];
 	/** Tokens the cycle should reclaim; a target, not a quota. */
@@ -21,6 +47,8 @@ export interface PlanRequest {
 	/** The user's turns, verbatim, so the planner knows what the work is about. */
 	readonly userTurns: readonly string[];
 	readonly signal: AbortSignal;
+	/** Shared by every wave. Standalone calls get a fresh budget by default. */
+	readonly budget?: ReturnType<typeof createCallBudget>;
 	/** Real tokens per estimated token (provider-usage calibration); 1 when unknown. */
 	readonly tokenRatio?: number;
 	/** The effective routes for this cycle; the configured ones when omitted. */
@@ -49,6 +77,8 @@ export interface PlanResult {
 	readonly usage: PlanUsage;
 	/** Why nothing was selected, or why some selections were dropped. */
 	readonly notes: readonly string[];
+	/** Excluded by a model's window before a decision, not a content rejection. */
+	readonly notFittedIds?: readonly string[];
 	/** Set when a model call failed (error, rate limit after retries, truncation) rather than declined. */
 	readonly failure?: string;
 }

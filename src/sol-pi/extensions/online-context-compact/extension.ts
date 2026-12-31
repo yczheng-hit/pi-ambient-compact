@@ -158,6 +158,7 @@ export function createOnlineContextCompactExtension(options: OnlineContextCompac
 	const configuredKeepRecentTokens =
 		options.keepRecentTokens === undefined ? undefined : resolveKeepRecentTokens(options.keepRecentTokens);
 	const cacheWriteReadRatio = resolveCacheWriteReadRatio(options.cacheWriteReadRatio);
+	const planOnly = options.economicCompaction === false;
 
 	return (pi) => {
 		let state: OnlineState = initialOnlineState();
@@ -229,7 +230,7 @@ export function createOnlineContextCompactExtension(options: OnlineContextCompac
 				const completedIds = transition.completedSteps.map((step) => step.id);
 				if (completedIds.length > 0) {
 					state = recordBoundary(state, steps, progressSummary(input, completedIds[0] ?? ""));
-					if (!pendingBoundary) pendingBoundary = { toolCallId: input.toolCallId };
+					if (!planOnly && !pendingBoundary) pendingBoundary = { toolCallId: input.toolCallId };
 				} else {
 					state = { ...state, plan: [...steps] };
 				}
@@ -249,34 +250,25 @@ export function createOnlineContextCompactExtension(options: OnlineContextCompac
 		});
 
 		pi.on("session_start", (_event, context) => restore(context));
-		pi.on("session_before_tree", () => (compactionInFlight ? { cancel: true } : undefined));
 		pi.on("session_tree", (_event, context) => restore(context));
 
-		// Count a provider request only when it carries an agent-loop context. Pi builds each agent
-		// request with one context event before the provider sends it. A build that never reaches the
-		// provider, such as the one Pi still starts after this extension aborts at a boundary, is not
-		// a request. Pi 1.0 cache warming replays the last request through before_provider_request
-		// without a context event; a replay is not a request either.
-		pi.on("context", (event, context) => {
-			ensureRestored(context);
-			observedMessages = [...event.messages];
-			requestPending = !context.signal?.aborted;
-		});
-
+		// Only count agent-loop requests that reach the provider. Cache warming replays
+		// before_provider_request without starting a turn or building a new context.
 		pi.on("before_provider_request", (_event, context) => {
 			if (!requestPending) return;
 			requestPending = false;
 			ensureRestored(context);
-			state = recordProviderRequest(state, contextTokens(context));
-			// Skip per-request JSONL persistence when Live Compact owns compaction, avoiding
-			// thousands of redundant state entries in long sessions.
-			if (options.economicCompaction !== false) {
-				save();
+			if (planOnly) {
+				// Keep boundary intervals, but don't sample token growth across unmeasured requests
+				// or append a session entry until the next plan or lifecycle change.
+				state = { ...state, requestCount: state.requestCount + 1, lastContextTokens: null };
+				return;
 			}
+			state = recordProviderRequest(state, contextTokens(context));
+			save();
 		});
 
-		// The assistant message ends the request a context event started, whether or not it reached
-		// the provider, so a later replay cannot take its place.
+		// A failed build must not make a later replay count as a request.
 		pi.on("message_end", (event) => {
 			if (event.message.role === "assistant") requestPending = false;
 		});
@@ -300,13 +292,54 @@ export function createOnlineContextCompactExtension(options: OnlineContextCompac
 			return { action: "continue" as const };
 		});
 
+		pi.on("session_compact", (event, context) => {
+			ensureRestored(context);
+			compactionRefused = false;
+			state = recordCompaction(
+				state,
+				event.fromExtension || !activeDebt ? { debtTokens: 0, repaymentTokens: 0 } : activeDebt,
+			);
+			save();
+			pendingBoundary = undefined;
+			selected = undefined;
+			activeDebt = undefined;
+			requestPending = false;
+			observedMessages = [];
+		});
+
+		pi.on("session_shutdown", () => {
+			releaseContinuation();
+			pendingBoundary = undefined;
+			selected = undefined;
+			activeDebt = undefined;
+			compactionInFlight = false;
+			requestPending = false;
+		});
+
+		if (planOnly) {
+			// Pi filters and snapshots messages for each context handler, even one that
+			// ignores the event. A turn marker is enough to identify real requests here.
+			pi.on("turn_start", (_event, context) => {
+				ensureRestored(context);
+				requestPending = !context.signal?.aborted;
+			});
+			return;
+		}
+
+		pi.on("session_before_tree", () => (compactionInFlight ? { cancel: true } : undefined));
+		pi.on("context", (event, context) => {
+			ensureRestored(context);
+			observedMessages = [...event.messages];
+			requestPending = !context.signal?.aborted;
+		});
+
 		pi.on("turn_end", (event, context) => {
 			// Plan chatter cannot make a rejected compact feasible. Require actual
 			// tool work or new user input before attempting another boundary.
 			if (event.toolResults.some((item) => item.toolName !== "update_plan" && !item.isError)) compactionRefused = false;
 			const boundary = pendingBoundary;
 			pendingBoundary = undefined;
-			if (!boundary || selected || compactionRefused || options.economicCompaction === false) return;
+			if (!boundary || selected || compactionRefused) return;
 			const toolResult = event.toolResults.find((item) => item.toolCallId === boundary.toolCallId);
 			if (
 				event.message.role !== "assistant" ||
@@ -486,29 +519,5 @@ export function createOnlineContextCompactExtension(options: OnlineContextCompac
 		pi.on("session_before_compact", (event) =>
 			selected && event.reason === "threshold" ? { cancel: true } : undefined,
 		);
-
-		pi.on("session_compact", (event, context) => {
-			ensureRestored(context);
-			compactionRefused = false;
-			state = recordCompaction(
-				state,
-				event.fromExtension || !activeDebt ? { debtTokens: 0, repaymentTokens: 0 } : activeDebt,
-			);
-			save();
-			pendingBoundary = undefined;
-			selected = undefined;
-			activeDebt = undefined;
-			requestPending = false;
-			observedMessages = [];
-		});
-
-		pi.on("session_shutdown", () => {
-			releaseContinuation();
-			pendingBoundary = undefined;
-			selected = undefined;
-			activeDebt = undefined;
-			compactionInFlight = false;
-			requestPending = false;
-		});
 	};
 }

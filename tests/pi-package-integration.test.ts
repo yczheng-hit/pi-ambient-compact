@@ -158,9 +158,9 @@ it.each([
 		});
 		expect(stderr).not.toMatch(/error|failed/iu);
 		expect(records.some((record) => record.type === "agent_start")).toBe(false);
-		// The protocol's Live Compact check: the /live-compact command is registered only in that profile.
+		// Live Compact has one public command; the retired alias must not reappear.
 		const commands = records.find((record) => record.id === "commands")?.data?.commands as Array<{ name: string }>;
-		expect(commands.some((command) => command.name === "ambient-compact")).toBe("liveCompact" in profile);
+		expect(commands.filter((command) => command.name === "ambient-compact")).toHaveLength("liveCompact" in profile ? 1 : 0);
 		expect(commands.some((command) => command.name === "live-compact")).toBe(false);
 	} finally {
 		await rm(cwd, { recursive: true, force: true });

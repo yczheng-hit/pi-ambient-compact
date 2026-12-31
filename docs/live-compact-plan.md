@@ -464,7 +464,7 @@ Pi 原生状态栏可能使用上次 usage 或 canonical 投影估计，与本�
 - `liveCompact` 缺失/关闭时保持上游原义；新模式要求 ObservationPack 开启、EPR 关闭；OCC 可选，开启时关闭经济压缩；Action Fusion 不受影响。`cacheWriteReadRatio` 只保留旧模式含义。
 - 单一配置来源和项目可信检查继续保留；项目文件替换用户文件，不跨文件合并。未知字段及非法类型仍报错，不增加 provider URL、凭据、shell、storage 或专用环境变量。
 - 首版在扩展初始化时读取配置，修改后需重载扩展或重启；已有卡片保持稳定，新参数只影响新决策。旧后台快照不得在重载后提交。
-- `/live-compact status` 显示配置/实际水位、摘要/核验路由、时限和降级原因；暂停维护只停止新决策，不关闭安全检查。
+- `/ambient-compact status` 显示配置/实际水位、摘要/核验路由、时限和降级原因；暂停维护只停止新决策，不关闭安全检查。
 - 这是高保留 profile，不是原安装协议的 all-enabled profile。原 all-enabled 回归在新模式关闭时执行；正式安装采用哪个 profile 必须明确记录，不能偷偷忽略检查。
 - 归档完整性、来源/角色/配对、摘要质量门、最终预算复核、同会话单任务及晚到结果隔离是强制底线，不提供绕过开关。
 
@@ -513,7 +513,7 @@ Pi 原生状态栏可能使用上次 usage 或 canonical 投影估计，与本�
 - 仅可标为局部维护原型，尚不能声称解决原生压缩过深。
 - **完成记录**：
   - 新增 `extensions/live-compact/`，包含 `budget.ts`、`policy.ts`、`card.ts`、`index.ts`；共享配置 schema 位于 `src/sol-pi/live-compact-config.mjs`（纯 JS，CLI 与运行时共用）。
-  - 增加 `/live-compact` 状态命令和 ledger。
+  - 增加 `/ambient-compact` 状态命令和 ledger。
   - 测试 `tests/live-compact-{config,policy,agent-session}.test.ts`，以及启用新模式的真实 RPC CLI 启动用例。
   - 真实 AgentSession 验证了以下行为：低水位不处理；默认水位最终稳定在约 74%；最近 3 轮保持原文；原生压缩未触发；`obs_recall` 能召回原文；非默认水位生效；保护内容超出上限时只报告缺口，不破坏保护。对照组（不启用新模式）会触发原生压缩。
   - 尚未实现：请求准入（P2）、限域摘要（P3）。局部整理不够时，仍会退回原生压缩，并给出提示。

@@ -2,18 +2,20 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  */
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { VERSION, type ExtensionAPI, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { homedir } from "node:os";
 import { fakeToolContext, type ToolExecuteContext } from "./helpers.ts";
-import { normalizeWindowsShellPath, resolveToolPath } from "../src/sol-pi/extensions/action-fusion/file-queue.ts";
+import { literalToolPaths, normalizeWindowsShellPath, resolveToolPath } from "../src/sol-pi/extensions/action-fusion/file-queue.ts";
 import { createActionFusionExtension, type ActionFusionOptions } from "../src/sol-pi/extensions/action-fusion/index.ts";
 
 const tempDirs: string[] = [];
+const literal = literalToolPaths(VERSION);
+const legacyPath = (cwd: string, input: string) => resolveToolPath(cwd, input, "1.5.2");
 
 async function createTempDir(): Promise<string> {
 	const dir = await mkdtemp(join(tmpdir(), "action-fusion-paths-"));
@@ -52,8 +54,8 @@ describe("Action Fusion file URL paths", () => {
 		const cwd = join(tmpdir(), "action-fusion-cwd");
 		const target = resolve(tmpdir(), name);
 		const url = pathToFileURL(target).href;
-		expect(resolveToolPath(cwd, url)).toBe(target);
-		expect(resolveToolPath(cwd, `@${url}`)).toBe(target);
+		expect(legacyPath(cwd, url)).toBe(target);
+		expect(legacyPath(cwd, `@${url}`)).toBe(target);
 	});
 
 	it("converts Git Bash, MSYS, Cygwin, and WSL drive paths on Windows", () => {
@@ -83,54 +85,59 @@ describe("Action Fusion file URL paths", () => {
 		const cwd = join(tmpdir(), "action-fusion-cwd");
 		withPlatform("win32", () => {
 			for (const prefix of ["", "@"]) {
-				expect(resolveToolPath(cwd, `${prefix}${input}`)).toBe(resolve(cwd, nativePath));
+				expect(legacyPath(cwd, `${prefix}${input}`)).toBe(resolve(cwd, nativePath));
 			}
 		});
 	});
 
 	it("composes Unicode, optional @, and Windows home expansion", () => {
 		withPlatform("win32", () => {
-			expect(resolveToolPath("/work", "@~\\a\u00a0b.txt")).toBe(resolve(homedir(), "a b.txt"));
+			expect(legacyPath("/work", "@~\\a\u00a0b.txt")).toBe(resolve(homedir(), "a b.txt"));
 		});
 	});
 
 	it.skipIf(process.platform === "win32")("resolves a POSIX path on a POSIX host", () => {
-		expect(resolveToolPath("/work", "/c/src/app.ts")).toBe("/c/src/app.ts");
+		expect(legacyPath("/work", "/c/src/app.ts")).toBe("/c/src/app.ts");
 	});
 
 	it("expands a Windows home-relative path", () => {
 		withPlatform("win32", () => {
-			expect(resolveToolPath("/work", "~\\notes.txt")).toBe(resolve(homedir(), "notes.txt"));
+			expect(legacyPath("/work", "~\\notes.txt")).toBe(resolve(homedir(), "notes.txt"));
 		});
 		withPlatform("linux", () => {
 			// A backslash is an ordinary filename character here.
-			expect(resolveToolPath("/work", "~\\notes.txt")).toBe(resolve("/work", "~\\notes.txt"));
+			expect(legacyPath("/work", "~\\notes.txt")).toBe(resolve("/work", "~\\notes.txt"));
 		});
 	});
 
 	it("preserves ordinary relative and absolute path semantics", () => {
 		const cwd = join(tmpdir(), "action-fusion-cwd");
 		const target = join(cwd, "target.txt");
-		expect(resolveToolPath(cwd, "target.txt")).toBe(target);
-		expect(resolveToolPath(cwd, "@target.txt")).toBe(target);
-		expect(resolveToolPath(cwd, target)).toBe(target);
+		expect(legacyPath(cwd, "target.txt")).toBe(target);
+		expect(legacyPath(cwd, "@target.txt")).toBe(target);
+		expect(legacyPath(cwd, target)).toBe(target);
 	});
 
 	it.each(["\u00A0", "\u2000", "\u200A", "\u202F", "\u205F", "\u3000"])(
-		"normalizes Unicode space %s like Pi's built-in file tools",
+		"normalizes Unicode space %s on legacy Pi",
 		(space) => {
 			const cwd = join(tmpdir(), "action-fusion-cwd");
-			expect(resolveToolPath(cwd, `target${space}file.txt`)).toBe(join(cwd, "target file.txt"));
+			expect(legacyPath(cwd, `target${space}file.txt`)).toBe(join(cwd, "target file.txt"));
 		},
 	);
 
 	it.each([
 		{ name: "write", prefix: "" }, { name: "edit", prefix: "" },
-		{ name: "write", prefix: "@" }, { name: "edit", prefix: "@" },
+		...(literal && process.platform === "win32" ? [] : [{ name: "write", prefix: "@" }, { name: "edit", prefix: "@" }]),
 	])("runs then_run after a real $name through an escaped $prefix file URL", async ({ name, prefix }) => {
 		const cwd = await createTempDir();
-		const target = join(cwd, "space and #hash %.txt");
-		if (name === "edit") await writeFile(target, "before\n");
+		const urlTarget = join(cwd, "space and #hash %.txt");
+		const path = prefix + pathToFileURL(urlTarget).href;
+		const target = literal && prefix === "@" ? resolve(cwd, path) : urlTarget;
+		if (name === "edit") {
+			await mkdir(dirname(target), { recursive: true });
+			await writeFile(target, "before\n");
+		}
 		const commands: string[] = [];
 		const tools = loadTools({
 			bashOptions: { operations: { exec: async (command, commandCwd) => {
@@ -141,7 +148,7 @@ describe("Action Fusion file URL paths", () => {
 			} } },
 		});
 		const input = {
-			path: `${prefix}${pathToFileURL(target).href}`,
+			path,
 			...(name === "write" ? { content: "after\n" } : { edits: [{ oldText: "before", newText: "after" }] }),
 			then_run: { command: "check target" },
 		};
@@ -156,7 +163,7 @@ describe("Action Fusion file URL paths", () => {
 
 	it.each(["write", "edit"])("runs then_run after a real %s through a Unicode-space path", async (name) => {
 		const cwd = await createTempDir();
-		const target = join(cwd, `${name} space.txt`);
+		const target = join(cwd, literal && name === "write" ? "write\u00A0space.txt" : `${name} space.txt`);
 		if (name === "edit") await writeFile(target, "before\n");
 		const commands: string[] = [];
 		const tools = loadTools({
@@ -179,6 +186,22 @@ describe("Action Fusion file URL paths", () => {
 			text: expect.stringMatching(/^\[then_run:succeeded\](?:\n|$)/),
 		});
 		expect(await readFile(target, "utf8")).toBe("after\n");
+	});
+
+	it.each(["@types/global.d.ts", "会議\u3000メモ.md"])("uses the same file as Pi for write, edit and their follow-ups: %s", async (path) => {
+		const cwd = await createTempDir();
+		const expected = join(cwd, literal ? path : path.replace(/^@/u, "").replace("\u3000", " "));
+		const seen: string[] = [];
+		const tools = loadTools({ bashOptions: { operations: { exec: async () => {
+			seen.push(await readFile(expected, "utf8"));
+			return { exitCode: 0 };
+		} } } });
+		const params = { path, then_run: { command: "check target" } };
+		await tools.get("write")!.execute("write", { ...params, content: "first" }, undefined, undefined, context(cwd));
+		if (literal && path.includes("\u3000")) await writeFile(join(cwd, "会議 メモ.md"), "different");
+		await tools.get("edit")!.execute("edit", { ...params, edits: [{ oldText: "first", newText: "second" }] }, undefined, undefined, context(cwd));
+		expect(seen).toEqual(["first", "second"]);
+		if (literal && path.includes("\u3000")) expect(await readFile(join(cwd, "会議 メモ.md"), "utf8")).toBe("different");
 	});
 
 	it("executes a real bash follow-up after writing through a file URL", async () => {

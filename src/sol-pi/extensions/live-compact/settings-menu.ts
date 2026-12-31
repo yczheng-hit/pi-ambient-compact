@@ -57,6 +57,7 @@ export type SettingsMenuOptions = {
 	prepare: (signal: AbortSignal) => Promise<void>;
 	guard: (values: SettingValues) => void;
 	apply: (values: SettingValues, session: SettingsSessionState) => void;
+	onReloadRequired?: (message: string) => void;
 };
 
 export type SettingsMenuFactory<T> = (
@@ -69,9 +70,22 @@ export type SettingsMenuFactory<T> = (
 export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<undefined> {
 	return (tui, theme, keys, done) => {
 		let baseline = sessionBaseline(options.snapshot, options.session);
-		let active = { ...options.current };
+		const running = options.current.strategy ?? "local-tools";
+		const strategyStatus = () => baseline.values.strategy === running
+			? `Running: ${running}`
+			: `Running: ${running} · Pending: ${baseline.values.strategy} (/reload)${running === "dynamic-ai" ? " · AI paused" : ""}`;
+		// The strategy field edits the file, not the registered runtime.
+		let active: SettingValues = { ...options.current, strategy: baseline.values.strategy ?? running };
 		let draft = { ...active };
 		let changes: SettingChanges = { ...options.session.changes };
+		const isRoute = (id: string) => id === "summaryRoute" || id === "verificationRoute";
+		// Only model choices made in this menu can be shared. Keep them eligible for
+		// Ctrl+S after Apply, but never promote an earlier TUI/CLI override implicitly.
+		const sessionOnlyRoutes: SettingValues = {};
+		for (const [id, value] of Object.entries(changes)) {
+			if (isRoute(id) && value !== undefined) sessionOnlyRoutes[id] = value;
+		}
+		const inheritedValue = (id: string) => isRoute(id) ? baseline.values[id] : baseline.inherited[id];
 		let notice = Object.keys(changes).length
 			? "Session settings shown. Not saved to configuration files."
 			: "Draft changes apply only when applied or saved.";
@@ -116,7 +130,7 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 		const actionItems: SelectItem[] = [
 			{ value: "apply", label: "Apply to session" },
 			{ value: "save", label: "Save and close" },
-			...(options.runNow ? [{ value: "run", label: "Run maintenance now" }] : []),
+			...(options.runNow ? [{ value: "run", label: "Run maintenance now (dynamic-ai)" }] : []),
 			{ value: "inherit", label: "Use inherited value for selected setting" },
 			{ value: "details", label: "Details, errors, and save target" },
 		];
@@ -156,15 +170,19 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 		};
 		const change = (field: SettingsField, value: SettingValue | undefined) => {
 			if (options.store.locked[field.id]) return;
+			if (isRoute(field.id)) delete sessionOnlyRoutes[field.id];
 			const target = baseline.file === options.store.globalFile ? baseline.global : baseline.project;
 			if (value === undefined) {
-				if (Object.hasOwn(target.data, field.id)) changes[field.id] = undefined;
+				if (!isRoute(field.id) && Object.hasOwn(target.data, field.id)) changes[field.id] = undefined;
 				else delete changes[field.id];
-				const inherited = baseline.inherited[field.id];
+				const inherited = inheritedValue(field.id);
 				if (inherited !== undefined) draft[field.id] = inherited;
 			} else {
 				draft[field.id] = value;
-				if (value === active[field.id]) {
+				if (isRoute(field.id)) {
+					// An explicit working model stays pinned even if disk also follows it today.
+					changes[field.id] = value;
+				} else if (value === active[field.id]) {
 					if (Object.hasOwn(options.session.changes, field.id)) {
 						changes[field.id] = options.session.changes[field.id];
 					} else {
@@ -179,9 +197,11 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 			failed = false;
 			notice = dirty()
 				? `${dirty()} draft change(s). Not applied.`
-				: Object.keys(changes).length
-					? "No draft changes. Session settings are not saved to configuration files."
-					: "No unsaved changes.";
+				: isRoute(field.id) && value !== undefined
+					? "Model selected for saving. Ctrl+S writes it to the configuration file."
+					: Object.keys(changes).length
+						? "No draft changes. Session settings are not saved to configuration files."
+						: "No unsaved changes.";
 			child = undefined;
 			updateFocus();
 		};
@@ -208,7 +228,7 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 			if (field.customText) choices.push({ value: "custom-text", label: `Custom (${field.customText.placeholder})…` });
 			choices.push({
 				value: "inherit",
-				label: `Use inherited value (${fieldValue(field, baseline.inherited[field.id])})`,
+				label: `Use inherited value (${fieldValue(field, inheritedValue(field.id))})`,
 			});
 			const picker = new SelectList(choices, 8, listTheme);
 			const index = choiceList.indexOf(current);
@@ -239,7 +259,14 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 		};
 		const commit = async (mode: "apply" | "save", closeAfter = false) => {
 			if (busy || disposed) return;
-			if (!dirty() && !pendingApply && (mode === "apply" || !Object.keys(changes).length)) {
+			if (mode === "apply" && Object.hasOwn(changes, "strategy")) {
+				failed = true;
+				notice = `Strategy cannot be applied to a session. Save to disk, then /reload. Still running: ${running}.`;
+				return;
+			}
+			const diskChanges = { ...changes };
+			for (const id of Object.keys(sessionOnlyRoutes)) delete diskChanges[id];
+			if (!dirty() && !pendingApply && (mode === "apply" || !Object.keys(diskChanges).length)) {
 				notice = mode === "apply" ? "No draft changes to apply." : "No changes to save.";
 				if (closeAfter) close();
 				return;
@@ -256,15 +283,15 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 				signal.throwIfAborted();
 				options.guard(draft);
 				if (mode === "save") {
-					baseline = await options.store.save(baseline, changes, signal, options.guard);
-					draft = { ...baseline.values };
-					changes = {};
+					baseline = await options.store.save(baseline, diskChanges, signal, options.guard);
+					draft = { ...baseline.values, ...sessionOnlyRoutes };
+					changes = { ...sessionOnlyRoutes };
 					pendingApply = true;
 				}
 				signal.throwIfAborted();
 				options.guard(draft);
 				options.apply(
-					{ ...draft },
+					{ ...draft, strategy: running },
 					{
 						changes: { ...changes },
 						...(Object.keys(changes).length ? { baseline } : {}),
@@ -275,7 +302,12 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 				if (Object.keys(changes).length) options.session.baseline = baseline;
 				else delete options.session.baseline;
 				pendingApply = false;
-				notice = mode === "save" ? "Saved and applied." : "Applied to session. Configuration files unchanged.";
+				if (mode === "save" && baseline.values.strategy !== running) {
+					notice = `Saved to disk. ${strategyStatus()}. Run /reload to switch strategies.`;
+					options.onReloadRequired?.(notice);
+				} else {
+					notice = mode === "save" ? "Saved and applied." : "Applied to session. Configuration files unchanged.";
+				}
 				if (closeAfter) close();
 			} catch (error) {
 				failed = true;
@@ -326,7 +358,8 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 			const content = [
 				notice,
 				`Save target: ${baseline.file}`,
-				options.status(draft),
+				strategyStatus(),
+				options.status({ ...draft, strategy: running }),
 				...(extra.length > 0 ? [extra.join("\n")] : []),
 				...(field
 					? [
@@ -426,6 +459,7 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 					text(`${keyName("tui.select.up")}/${keyName("tui.select.down")} scroll · ${keyName("tui.select.cancel")} back`);
 					return lines.map((line) => truncateToWidth(line, width));
 				}
+				text(`${strategyStatus()}${draftChanged("strategy") ? ` · Draft: ${draft.strategy} (save + /reload)` : ""}`, "accent");
 				if (height > 11) text(`Save to: ${baseline.file}`);
 				const statusLines = new Text(notice, 0, 0).render(width);
 				const statusBudget = Math.max(1, Math.min(statusLines.length, height - 9));
@@ -536,7 +570,7 @@ export function settingsMenu(options: SettingsMenuOptions): SettingsMenuFactory<
 					if (height - lines.length > footerRows + 2 * gap) {
 						text(field ? `${source(field.id)} · ${field.description}` : "No matching settings.", "muted");
 					}
-					if (height - lines.length > footerRows + 2 * gap) text(options.status(draft), "muted");
+					if (height - lines.length > footerRows + 2 * gap) text(options.status({ ...draft, strategy: running }), "muted");
 					if (gap) lines.push("");
 					zone(actions, "actions");
 					if (gap) lines.push("");

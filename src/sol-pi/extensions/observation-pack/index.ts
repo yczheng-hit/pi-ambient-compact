@@ -43,7 +43,9 @@ import {
 	placeholderFor,
 	type RecallChunk,
 	readRecallChunk,
+	searchRecall,
 } from "./observation.ts";
+import { MAX_QUERY_BYTES } from "./search.ts";
 
 const RECALL_MAX_BYTES = 16 * 1024;
 const RECALL_MAX_LINES = 400;
@@ -75,7 +77,8 @@ function isMissing(error: unknown): boolean {
  * The id covers tool name, call id, and content hash, so a match is the same
  * payload; `ensureStored` verifies any existing object byte for byte.
  */
-async function rebuildFromBranch(ctx: ExtensionContext, root: string, id: string): Promise<boolean> {
+async function rebuildFromBranch(ctx: ExtensionContext, root: string, id: string, signal?: AbortSignal): Promise<boolean> {
+	signal?.throwIfAborted();
 	for (const entry of ctx.sessionManager.getBranch()) {
 		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
 		const message = entry.message;
@@ -105,73 +108,78 @@ export function createObservationPackExtension(options: ObservationPackOptions =
 		pi.registerTool({
 			name: "obs_recall",
 			label: "Recall Observation",
-			description: "Read a stored large tool result by observation id and byte offset.",
-			promptSnippet: "Recall a paged excerpt from a previously replaced large tool result",
+			description: "Read a stored tool result by id and byte offset, or search it for literal text and get snippets with byte offsets.",
+			promptSnippet: "Read or search a previously replaced large tool result",
 			renderShell: "self",
 			parameters: Type.Object({
 				id: Type.String({ description: "Observation id from a placeholder" }),
 				offset: Type.Optional(Type.Integer({ minimum: 0, description: "Byte offset, default 0" })),
+				query: Type.Optional(Type.String({
+					minLength: 1,
+					maxLength: MAX_QUERY_BYTES,
+					description: `Case-sensitive literal text, not regex (up to ${MAX_QUERY_BYTES} UTF-8 bytes). Omit to read raw bytes.`,
+				})),
 			}),
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 				if (!isObservationId(params.id)) throw new Error(`Unknown observation id: ${params.id}`);
 				const offset = params.offset ?? 0;
-				let chunk: RecallChunk;
 				const root = runtimeRoot(ctx);
-				const read = () => readRecallChunk(observationPath(root, params.id), offset, RECALL_LIMITS);
+				const path = observationPath(root, params.id);
+				const read = async () => {
+					if (params.query === undefined) return readRecallChunk(path, offset, RECALL_LIMITS);
+					const page = await searchRecall(path, params.query, offset, signal);
+					return { ...page, bytes: Buffer.byteLength(page.text), lines: countLines(page.text) };
+				};
+				let chunk: RecallChunk & { matches?: number };
 				try {
 					chunk = await read();
 				} catch (error) {
 					if (!isMissing(error)) throw error;
 					// A fork, clone, or moved session carries cards whose archive lives under another
 					// session's runtime root. Rebuild the object from the unmodified branch history.
-					if (!(await rebuildFromBranch(ctx, root, params.id))) {
+					if (!(await rebuildFromBranch(ctx, root, params.id, signal))) {
 						throw new Error(`Unknown observation id: ${params.id}`);
 					}
 					chunk = await read();
 				}
 				const header = [
 					`[obs_recall id=${params.id} offset=${offset} next_offset=${chunk.nextOffset} eof=${chunk.eof}]`,
-					`[chunk_bytes=${chunk.bytes} chunk_lines=${chunk.lines}; use next_offset to continue]`,
+					chunk.matches === undefined
+						? `[chunk_bytes=${chunk.bytes} chunk_lines=${chunk.lines}; use next_offset to continue]`
+						: `[matches=${chunk.matches}; byte offsets and JSON snippets; continue with same query and next_offset]`,
 				].join("\n");
 				const content = `${header}\n${chunk.text}`;
 				if (Buffer.byteLength(content, "utf8") > RECALL_MAX_BYTES || countLines(content) > RECALL_MAX_LINES) {
 					throw new Error("Recall output exceeded its hard limit");
 				}
-				await ledgerFor(ctx)({
-					event: "recall",
+				const details = {
 					id: params.id,
 					offset,
 					bytes: chunk.bytes,
 					lines: chunk.lines,
 					nextOffset: chunk.nextOffset,
 					eof: chunk.eof,
-				});
+					...(chunk.matches === undefined ? {} : { matches: chunk.matches }),
+				};
+				await ledgerFor(ctx)({ event: "recall", ...details });
 				return {
 					content: [{ type: "text", text: content }],
-					details: {
-						id: params.id,
-						offset,
-						bytes: chunk.bytes,
-						lines: chunk.lines,
-						nextOffset: chunk.nextOffset,
-						eof: chunk.eof,
-					},
+					details,
 				};
 			},
 			renderCall(params, theme) {
 				const offset = params.offset ?? 0;
-				const base = new Text(theme.fg("dim", `Recall ${params.id} from byte ${offset}`), 0, 0);
+				const verb = params.query === undefined ? "Recall" : "Search";
+				const base = new Text(theme.fg("dim", `${verb} ${params.id} from byte ${offset}`), 0, 0);
 				return renderSolPiTool(theme, "Observation Pack", "full observation replay avoided", base);
 			},
 			renderResult(result, { isPartial }, theme) {
-				const details = result.details as { bytes?: number; lines?: number } | undefined;
+				const details = result.details as { bytes?: number; lines?: number; matches?: number } | undefined;
+				const summary = details?.matches === undefined
+					? `Recalled ${details?.bytes ?? 0} bytes across ${details?.lines ?? 0} lines`
+					: `Search matches on this page: ${details.matches}`;
 				const base = new Text(
-					theme.fg(
-						isPartial ? "warning" : "dim",
-						isPartial
-							? "Recalling the requested slice..."
-							: `Recalled ${details?.bytes ?? 0} bytes across ${details?.lines ?? 0} lines`,
-					),
+					theme.fg(isPartial ? "warning" : "dim", isPartial ? "Recalling the requested slice..." : summary),
 					0,
 					0,
 				);

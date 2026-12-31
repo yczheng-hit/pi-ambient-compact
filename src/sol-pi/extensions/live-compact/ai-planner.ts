@@ -20,7 +20,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { LiveCompactCallConfig, LiveCompactConfig } from "../../live-compact-config.mjs";
 import { estimateTextTokens } from "./budget.ts";
 import { completeText, type CompletionResult, resolveRoute } from "./model-call.ts";
-import { type Planner, type PlanSelection, renderSegment } from "./planner.ts";
+import { createCallBudget, type Planner, type PlanSelection, renderSegment } from "./planner.ts";
 import type { Segment } from "./segments.ts";
 
 export type CompleteFn = typeof completeText;
@@ -57,7 +57,7 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 	});
 }
 
-/** Share of a route's window the prompt may use; the rest is output and margin. */
+/** Share of a route's window for the calibrated prompt plus output; leave the rest as margin. */
 const PROMPT_WINDOW_SHARE = 0.75;
 const MAX_AUTO_OUTPUT_TOKENS = 64_000;
 
@@ -94,8 +94,7 @@ function segmentBlock(segment: Segment): string {
 	return `<segment id="${segment.id}" kind="${segment.kind}" tokens="${segment.tokens}" summary_cap="${summaryCap(segment)}">\n${renderSegment(segment)}\n</segment>`;
 }
 
-function generatePrompt(
-	candidates: readonly Segment[],
+function generationHeader(
 	userTurns: readonly string[],
 	reclaimTokens: number,
 	options?: {
@@ -113,36 +112,24 @@ function generatePrompt(
 	const pressure = options?.urgent
 		? `\n\nContext pressure: URGENT${pct} — context is at or above the urgent ceiling (or manual compaction was requested). You MUST select older exploratory reads, intermediate checks, or superseded outputs to reclaim tokens rather than returning an empty selection, even if they touch the same files as current work.`
 		: "";
-	const notes =
-		feedback && feedback.size > 0
-			? `\n\nA checker rejected earlier summaries of these segments. Fix every listed problem:\n${[...feedback]
-					.map(([id, problems]) => `- ${id}: ${problems.join("; ") || "unspecified"}`)
-					.join("\n")}`
-			: "";
-	return `User requests in this session (verbatim, oldest first):\n${turns}\n\nReclaim target: about ${reclaimTokens} tokens.${pressure}${notes}\n\nCandidate segments (oldest first):\n${candidates.map(segmentBlock).join("\n")}`;
+	const notes = feedback?.size ? "\n\nA checker rejected earlier summaries of these segments. Fix every listed problem." : "";
+	return `User requests in this session (verbatim, oldest first):\n${turns}\n\nReclaim target: about ${reclaimTokens} tokens.${pressure}${notes}\n\nCandidate segments (oldest first):`;
 }
 
-function verifyPrompt(
-	pairs: ReadonlyArray<{ readonly segment: Segment; readonly summary: string }>,
-	feedback?: ReadonlyMap<string, readonly string[]>,
-): string {
-	const retryHeader =
-		feedback && feedback.size > 0
-			? [
-					"This is a regenerated summary pass after addressing prior verification feedback:",
-					...[...feedback]
-						.filter(([id]) => pairs.some((p) => p.segment.id === id))
-						.map(([id, problems]) => `- ${id}: ${problems.join("; ") || "unspecified"}`),
-					"On this retry pass, mark ok: true as long as the summary fixed the prior feedback, contains no factual contradictions or fabricated facts, and does not invert success/failure outcomes. Do NOT reject for omitting secondary intermediate details, line numbers, or minor command flags.",
-					"",
-				].join("\n")
-			: "";
-	return (
-		retryHeader +
-		pairs
-			.map(({ segment, summary }) => `<segment id="${segment.id}">\n<original>\n${renderSegment(segment)}\n</original>\n<summary>\n${summary}\n</summary>\n</segment>`)
-			.join("\n")
-	);
+function feedbackFor(segment: Segment, feedback?: ReadonlyMap<string, readonly string[]>): string {
+	const problems = feedback?.get(segment.id);
+	return problems ? `Prior verification feedback for ${segment.id}: ${problems.join("; ") || "unspecified"}\n` : "";
+}
+
+const VERIFY_RETRY_HEADER = [
+	"This is a regenerated summary pass after addressing prior verification feedback:",
+	"On this retry pass, mark ok: true as long as the summary fixed the prior feedback, contains no factual contradictions or fabricated facts, and does not invert success/failure outcomes. Do NOT reject for omitting secondary intermediate details, line numbers, or minor command flags.",
+].join("\n");
+
+const verdictCost = () => 500;
+
+function verifyBlock(segment: Segment, summary: string): string {
+	return `<segment id="${segment.id}">\n<original>\n${renderSegment(segment)}\n</original>\n<summary>\n${summary}\n</summary>\n</segment>`;
 }
 
 /** Extract the first valid JSON object from a model answer (fences, surrounding prose, and trailing commas tolerated). */
@@ -259,34 +246,52 @@ export function parseVerdicts(text: string): Map<string, { readonly ok: boolean;
 	return verdicts;
 }
 
-function outputBudget(call: LiveCompactCallConfig, model: Model<Api>, wanted: number): number {
-	const limit = call.maxOutputTokens === "auto" ? MAX_AUTO_OUTPUT_TOKENS : call.maxOutputTokens;
-	return Math.max(1_024, Math.min(wanted, limit, model.maxTokens || limit));
+interface PlannerRoute {
+	readonly model: Model<Api>;
+	readonly config: LiveCompactCallConfig;
+	readonly system: string;
+	readonly ratio: number;
 }
 
-/**
- * Drop the newest candidates until the prompt fits the route's window. `ratio` turns the
- * character estimate into real tokens, as measured against provider usage for this session.
- */
-function fitCandidates(
-	candidates: readonly Segment[],
-	summaryModel: Model<Api>,
-	verifyModel: Model<Api>,
-	overheadTokens: number,
-	outputTokens: number,
-	ratio: number,
-): Segment[] {
-	const effectiveWindow = Math.min(summaryModel.contextWindow, verifyModel.contextWindow);
-	const room = Math.floor(effectiveWindow * PROMPT_WINDOW_SHARE) - outputTokens - overheadTokens;
-	const fitted: Segment[] = [];
-	let used = 0;
-	for (const segment of candidates) {
-		const tokens = Math.ceil(estimateTextTokens(segmentBlock(segment)) * ratio);
-		if (used + tokens > room) continue;
-		fitted.push(segment);
-		used += tokens;
+function outputLimit({ config, model }: PlannerRoute): number {
+	const limit = config.maxOutputTokens === "auto" ? MAX_AUTO_OUTPUT_TOKENS : config.maxOutputTokens;
+	return Math.min(limit, model.maxTokens || limit);
+}
+
+/** Charge the exact rendered prompt, including user turns, feedback and any repair instruction. */
+function outputRoom(route: PlannerRoute, prompt: string): number {
+	const input = estimateTextTokens(route.system) + estimateTextTokens(prompt);
+	return Math.floor(route.model.contextWindow * PROMPT_WINDOW_SHARE) - Math.ceil(input * route.ratio);
+}
+
+/** Pack whole blocks in priority order. A skipped block must not reserve output either. */
+function fitPrompt<T>(
+	route: PlannerRoute,
+	header: string,
+	items: readonly T[],
+	block: (item: T) => string,
+	outputCost: (item: T) => number,
+) {
+	const fitted: T[] = [];
+	const omitted: T[] = [];
+	const floor = Math.min(16_384, Math.floor(route.model.contextWindow * 0.2));
+	let wanted = 2_000;
+	let maxTokens = 0;
+	let prompt = header;
+	for (const item of items) {
+		const nextPrompt = prompt ? `${prompt}\n${block(item)}` : block(item);
+		const nextWanted = wanted + outputCost(item);
+		const reserve = Math.min(outputLimit(route), Math.max(floor, nextWanted));
+		if (reserve > outputRoom(route, nextPrompt)) {
+			omitted.push(item);
+			continue;
+		}
+		fitted.push(item);
+		prompt = nextPrompt;
+		wanted = nextWanted;
+		maxTokens = reserve;
 	}
-	return fitted;
+	return { fitted, omitted, prompt, maxTokens };
 }
 
 export function createAiPlanner(options: AiPlannerOptions): Planner {
@@ -294,7 +299,6 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 	const complete = options.complete ?? completeText;
 	const sleep = options.sleep ?? abortableSleep;
 	const maxCalls = config.maintenance.maxCallsPerCycle;
-	const maxRegenerations = Math.min(config.limits.maxRegenerations, Math.floor((maxCalls - 2) / 2));
 
 	return async (request, ctx: ExtensionContext) => {
 		const notes: string[] = [];
@@ -302,32 +306,41 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 		const ratio = Math.max(1, request.tokenRatio ?? 1);
 		const routes = request.routes ?? { summary: config.summary, verification: config.verification };
 		let calls = 0;
-		let logicalCalls = 0;
+		const budget = request.budget ?? createCallBudget(maxCalls);
+		const notFittedIds = new Set<string>();
 		let inputTokens = 0;
 		let outputTokens = 0;
 		const call = async (
-			model: Model<Api>,
-			routeCall: LiveCompactCallConfig,
-			system: string,
+			route: PlannerRoute,
 			prompt: string,
 			initialMaxTokens: number,
+			kind: "step" | "retry" = "step",
 		): Promise<CompletionResult> => {
-			logicalCalls += 1;
-			let currentMaxTokens = initialMaxTokens;
+			// Recompute for repair prompts too; neither a retry nor a large declared
+			// maxTokens is allowed to consume the route's input margin.
+			const limit = Math.min(outputLimit(route), outputRoom(route, prompt));
+			let currentMaxTokens = Math.min(limit, initialMaxTokens);
 			let lengthRetried = false;
 			for (let retry = 0; ; retry += 1) {
+				request.signal.throwIfAborted();
+				if (currentMaxTokens < 1 || !budget.tryTake(retry === 0 ? kind : "retry")) {
+					const errorMessage = currentMaxTokens < 1 ? "prompt exceeds model window" : "cycle call budget exhausted";
+					return { ok: false, stopReason: "error", text: "", inputTokens: 0, outputTokens: 0, errorMessage };
+				}
 				calls += 1;
-				const result = await complete(ctx, model, {
-					system,
+				const result = await complete(ctx, route.model, {
+					system: route.system,
 					prompt,
 					maxTokens: currentMaxTokens,
 					signal: request.signal,
-					timeoutMs: routeCall.timeoutMs,
+					timeoutMs: route.config.timeoutMs,
 				});
 				inputTokens += result.inputTokens;
 				outputTokens += result.outputTokens;
+				if (budget.retriesRemaining === 0 || request.signal.aborted) return result;
 				if (result.stopReason === "length" && !lengthRetried) {
-					const boosted = outputBudget(routeCall, model, Math.max(currentMaxTokens * 2, 32_768));
+					const measuredRoom = Math.floor(route.model.contextWindow * PROMPT_WINDOW_SHARE) - result.inputTokens;
+					const boosted = Math.min(limit, measuredRoom, Math.max(currentMaxTokens * 2, 32_768));
 					if (boosted > currentMaxTokens) {
 						lengthRetried = true;
 						currentMaxTokens = boosted;
@@ -342,53 +355,73 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 				await sleep(RETRY_DELAYS_MS[retry] ?? 15_000, request.signal);
 			}
 		};
-		const done = (selections: PlanSelection[]) => ({ selections, usage: { calls, inputTokens, outputTokens }, notes, ...(failure ? { failure } : {}) });
-
-		const summaryModel = resolveRoute(ctx, routes.summary);
-		const verifyModel = resolveRoute(ctx, routes.verification);
-		const wanted = request.candidates.reduce((sum, segment) => sum + summaryCap(segment), 0) + 2_000;
-		const generationFloor = Math.min(16_384, Math.floor(summaryModel.contextWindow * 0.2));
-		const generationTokens = outputBudget(routes.summary, summaryModel, Math.max(wanted, generationFloor));
-		const overhead = estimateTextTokens(GENERATE_SYSTEM) + estimateTextTokens(request.userTurns.join("\n")) + 500;
-		const candidates = fitCandidates(request.candidates, summaryModel, verifyModel, overhead, generationTokens, ratio);
-		if (candidates.length < request.candidates.length) notes.push(`${request.candidates.length - candidates.length} candidate(s) did not fit the summary model`);
-		if (candidates.length === 0) return done([]);
-		const byId = new Map(candidates.map((segment) => [segment.id, segment]));
-
-		let pending = candidates;
+		const done = (selections: PlanSelection[]) => ({
+			selections,
+			usage: { calls, inputTokens, outputTokens },
+			notes,
+			...(notFittedIds.size ? { notFittedIds: [...notFittedIds] } : {}),
+			...(failure ? { failure } : {}),
+		});
+		if (budget.remaining < 2) {
+			failure = "cycle call budget exhausted";
+			return done([]);
+		}
+		const maxRegenerations = Math.min(config.limits.maxRegenerations, Math.floor((budget.remaining - 2) / 2));
+		const summaryRoute = { model: resolveRoute(ctx, routes.summary), config: routes.summary, system: GENERATE_SYSTEM, ratio };
+		const verifyRoute = { model: resolveRoute(ctx, routes.verification), config: routes.verification, system: VERIFY_SYSTEM, ratio };
+		let pending = request.candidates;
 		let feedback: Map<string, readonly string[]> | undefined;
 		const accepted: PlanSelection[] = [];
-		for (let attempt = 0; attempt <= maxRegenerations && pending.length > 0 && logicalCalls + 2 <= maxCalls; attempt += 1) {
+		for (let attempt = 0; attempt <= maxRegenerations && pending.length > 0 && budget.remaining >= 2; attempt += 1) {
+			const verifyHeader = feedback?.size ? VERIFY_RETRY_HEADER : "";
+			const verificationBlock = (segment: Segment, summary: string) => feedbackFor(segment, feedback) + verifyBlock(segment, summary);
+			// Probe each original alone with the shortest nonempty summary. Only the
+			// actual selections and their generated text must fit as a batch below.
+			const verifiable = pending.filter((segment) => {
+				const probe = fitPrompt(verifyRoute, verifyHeader, [segment], (item) => verificationBlock(item, "x"), verdictCost);
+				if (probe.fitted.length) return true;
+				if (attempt === 0) notFittedIds.add(segment.id);
+				return false;
+			});
+			if (verifiable.length < pending.length) {
+				notes.push(`${pending.length - verifiable.length} candidate(s) did not fit the verification model`);
+			}
+			if (verifiable.length === 0) break;
+			const header = generationHeader(request.userTurns, request.reclaimTokens, {
+				feedback,
+				urgent: request.urgent,
+				usageRatio: request.usageRatio,
+			});
+			const generation = fitPrompt(summaryRoute, header, verifiable, (segment) => feedbackFor(segment, feedback) + segmentBlock(segment), summaryCap);
+			if (generation.omitted.length) {
+				notes.push(`${generation.omitted.length} candidate(s) did not fit the summary model`);
+				// A regeneration already has a previous verification verdict.
+				if (attempt === 0) for (const segment of generation.omitted) notFittedIds.add(segment.id);
+			}
+			pending = generation.fitted;
+			if (pending.length === 0) break;
 			const pendingTokens = Math.ceil(pending.reduce((sum, seg) => sum + seg.tokens, 0) * ratio);
 			request.onProgress?.(
 				attempt === 0
 					? `summarizing ${pending.length} segment(s) (~${pendingTokens.toLocaleString("en-US")} tokens)…`
 					: `regenerating ${pending.length} rejected summary(ies) (retry ${attempt}/${maxRegenerations})…`,
 			);
-			const promptText = generatePrompt(pending, request.userTurns, request.reclaimTokens, {
-				feedback,
-				urgent: request.urgent,
-				usageRatio: request.usageRatio,
-			});
-			let generated = await call(summaryModel, routes.summary, GENERATE_SYSTEM, promptText, generationTokens);
+			const generated = await call(summaryRoute, generation.prompt, generation.maxTokens);
 			if (!generated.ok) {
 				failure = `generation stopped: ${generated.stopReason}${generated.errorMessage ? ` (${generated.errorMessage.slice(0, 300)})` : ""}`;
 				break;
 			}
 			const pendingMap = new Map(pending.map((segment) => [segment.id, segment]));
 			let parsed = parseSelections(generated.text, pendingMap);
-			if (parsed.invalidFormat && !request.signal.aborted) {
+			if (parsed.invalidFormat && budget.retriesRemaining > 0 && !request.signal.aborted) {
 				request.onProgress?.("generation output was not valid JSON, retrying with strict JSON format…");
-				const repairPrompt = `${promptText}\n\nIMPORTANT: Your previous response was not valid JSON. Output ONLY a single strictly valid JSON object matching {"selections":[{"segment":"<segment id>","summary":"<text>"}]} with all quotes and newlines properly escaped, and NO prose or markdown outside the JSON.`;
-				const repaired = await call(summaryModel, routes.summary, GENERATE_SYSTEM, repairPrompt, generationTokens);
-				// Format repair shares the generation step's logical slot (like transient/length retries).
-				logicalCalls -= 1;
+				const repairPrompt = `${generation.prompt}\n\nIMPORTANT: Your previous response was not valid JSON. Output ONLY a single strictly valid JSON object matching {"selections":[{"segment":"<segment id>","summary":"<text>"}]} with all quotes and newlines properly escaped, and NO prose or markdown outside the JSON.`;
+				const repaired = await call(summaryRoute, repairPrompt, generation.maxTokens, "retry");
 				if (!repaired.ok) {
 					failure = `generation stopped: ${repaired.stopReason}${repaired.errorMessage ? ` (${repaired.errorMessage.slice(0, 300)})` : ""}`;
 					break;
 				}
-				generated = repaired;
-				parsed = parseSelections(generated.text, pendingMap);
+				parsed = parseSelections(repaired.text, pendingMap);
 			}
 			notes.push(...parsed.notes);
 			if (parsed.invalidFormat) {
@@ -397,53 +430,30 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 			}
 			if (parsed.selections.length === 0) break;
 
-			const rawPairs = parsed.selections.map((selection) => ({
-				selection,
-				segment: byId.get(selection.segmentId)!,
-				summary: selection.summary,
-			}));
-			const verifyRoom = verifyModel.contextWindow * PROMPT_WINDOW_SHARE - estimateTextTokens(VERIFY_SYSTEM) * ratio;
-			const pairs: Array<{ readonly selection: PlanSelection; readonly segment: Segment; readonly summary: string }> = [];
-			let verifyUsed = 0;
-			for (const item of rawPairs) {
-				const pairTokens = estimateTextTokens(verifyPrompt([item])) * ratio;
-				if (verifyUsed + pairTokens > verifyRoom) continue;
-				pairs.push(item);
-				verifyUsed += pairTokens;
-			}
-			if (pairs.length < rawPairs.length) {
-				notes.push(`${rawPairs.length - pairs.length} selected segment(s) did not fit the verification model`);
-			}
-			if (pairs.length === 0) {
-				notes.push("selected segments do not fit the verification model");
-				break;
-			}
-			const verifyText = verifyPrompt(pairs, feedback);
-			request.onProgress?.(`verifying ${pairs.length} summary(ies) against originals…`);
-			const verifyWanted = Math.max(16_384, 2_000 + pairs.length * 500);
-			const verified = await call(
-				verifyModel,
-				routes.verification,
-				VERIFY_SYSTEM,
-				verifyText,
-				outputBudget(routes.verification, verifyModel, verifyWanted),
+			const verification = fitPrompt(
+				verifyRoute,
+				verifyHeader,
+				parsed.selections,
+				({ segmentId, summary }) => verificationBlock(pendingMap.get(segmentId)!, summary),
+				verdictCost,
 			);
+			if (verification.omitted.length) {
+				notes.push(`${verification.omitted.length} selected segment(s) did not fit the verification model`);
+				if (attempt === 0) for (const selection of verification.omitted) notFittedIds.add(selection.segmentId);
+			}
+			if (verification.fitted.length === 0) break;
+			request.onProgress?.(`verifying ${verification.fitted.length} summary(ies) against originals…`);
+			const verified = await call(verifyRoute, verification.prompt, verification.maxTokens);
 			if (!verified.ok) {
 				failure = `verification stopped: ${verified.stopReason}${verified.errorMessage ? ` (${verified.errorMessage.slice(0, 300)})` : ""}`;
 				break;
 			}
 			let verifiedText = verified.text;
 			let verifyJson = parseJsonObject(verifiedText);
-			if ((!verifyJson || !Array.isArray(verifyJson.verdicts)) && !request.signal.aborted) {
+			if ((!verifyJson || !Array.isArray(verifyJson.verdicts)) && budget.retriesRemaining > 0 && !request.signal.aborted) {
 				request.onProgress?.("verification output was not valid JSON, retrying with strict JSON format…");
-				const repairedVerify = await call(
-					verifyModel,
-					routes.verification,
-					VERIFY_SYSTEM,
-					`${verifyText}\n\nIMPORTANT: Your previous response was not valid JSON. Output ONLY a strictly valid JSON object matching {"verdicts":[{"segment":"<segment id>","ok":true,"problems":[]}]} with no extra prose.`,
-					outputBudget(routes.verification, verifyModel, verifyWanted),
-				);
-				logicalCalls -= 1;
+				const repairPrompt = `${verification.prompt}\n\nIMPORTANT: Your previous response was not valid JSON. Output ONLY a strictly valid JSON object matching {"verdicts":[{"segment":"<segment id>","ok":true,"problems":[]}]} with no extra prose.`;
+				const repairedVerify = await call(verifyRoute, repairPrompt, verification.maxTokens, "retry");
 				if (!repairedVerify.ok) {
 					failure = `verification stopped: ${repairedVerify.stopReason}${repairedVerify.errorMessage ? ` (${repairedVerify.errorMessage.slice(0, 300)})` : ""}`;
 					break;
@@ -457,7 +467,7 @@ export function createAiPlanner(options: AiPlannerOptions): Planner {
 			}
 			const verdicts = parseVerdicts(verifiedText);
 			feedback = new Map();
-			for (const { selection } of pairs) {
+			for (const selection of verification.fitted) {
 				const verdict = verdicts.get(selection.segmentId);
 				if (verdict?.ok) accepted.push(selection);
 				else feedback.set(selection.segmentId, verdict?.problems ?? ["no verdict"]);

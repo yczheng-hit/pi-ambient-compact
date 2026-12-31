@@ -12,18 +12,15 @@
  * verified against real provider payloads (docs/live-compact-dynamic-plan.md
  * §10):
  *
- * - `episode`: the whole answer to an earlier user turn. Its first assistant
- *   message carries the summary; the rest is omitted:
- *   [user][summary][next user].
- * - `rounds`: consecutive complete tool rounds inside an episode. The first
- *   round keeps one tool call with compacted arguments and its result carries
- *   the summary; the rest is omitted: [call][result = summary][next assistant].
+ * - `episode`: the whole answer to an earlier user turn, when it fits.
+ * - `rounds`: consecutive complete tool rounds inside an episode.
+ * Both use the first tool call/result as the summary carrier and leave any
+ * trailing final answer verbatim.
  *
- * Kept verbatim, never in a segment: user, custom, and summary messages;
+ * Kept verbatim: user, custom, and summary messages;
  * system messages; messages already edited (no summary of a summary); rounds
- * with an error result, non-text content, unpaired calls, or an errored or
- * aborted assistant; the most recent tool rounds; and the latest episode's
- * final answer.
+ * with an error result in the active episode, non-text results, unpaired calls,
+ * or an errored or aborted assistant; the most recent tool rounds; final answers.
  */
 import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -73,9 +70,9 @@ export interface SegmentOptions {
 	readonly keepRecentToolRounds: number;
 	/** Model context window, used to scale segment size caps cleanly on large (e.g. 1M) windows. */
 	readonly contextWindow?: number;
-	/** Most rounds in one `rounds` segment. */
+	/** Most tool rounds in either segment shape. */
 	readonly maxRoundsPerSegment?: number;
-	/** Largest estimated size of one `rounds` segment. */
+	/** Grouping cap for both shapes; an indivisible larger round can stand alone. */
 	readonly maxSegmentTokens?: number;
 	/** Smallest estimated size worth summarizing. */
 	readonly minSegmentTokens?: number;
@@ -218,8 +215,8 @@ export function indexSegments(entries: readonly ProjectedSessionEntry[], options
 	}
 
 	const segments: Segment[] = [];
-	const push = (kind: SegmentKind, items: IndexedMessage[], episodeStart: number) => {
-		const tokens = estimateMessagesTokens(items.map((item) => item.message));
+	const size = (items: IndexedMessage[]) => estimateMessagesTokens(items.map((item) => item.message));
+	const push = (kind: SegmentKind, items: IndexedMessage[], episodeStart: number, tokens = size(items)) => {
 		if (tokens < minTokens) {
 			keep("small");
 			return;
@@ -234,10 +231,14 @@ export function indexSegments(entries: readonly ProjectedSessionEntry[], options
 			group.rounds.length > 0 &&
 			group.rounds.every((round) => !round.unsafe && !isProtected.has(round)) &&
 			!group.final?.edited;
-		// A whole earlier episode with a real user turn before it and at least one tool round.
-		if (!isLatest && group.episode.start >= 0 && allSafe && group.episode.body.length > 0) {
-			push("episode", group.episode.body, group.episode.start);
-			return;
+		// An oversized episode falls through to the same complete-round splitter as
+		// the active turn. Its final answer is not part of any of the resulting runs.
+		if (!isLatest && group.episode.start >= 0 && allSafe && group.rounds.length <= maxRounds) {
+			const tokens = size(group.episode.body);
+			if (tokens <= maxTokens) {
+				push("episode", group.episode.body, group.episode.start, tokens);
+				return;
+			}
 		}
 		if (group.malformed) keep("malformed_episode");
 		// Otherwise runs of safe, unprotected rounds.
@@ -307,20 +308,17 @@ export const sanitizeHallucinatedSummaryText = stripSummaryHeader;
 /** The text a summary carrier holds: a fixed header, then the summary. */
 export function summaryCarrierText(segment: Segment, summary: string, archiveId?: string): string {
 	const recall = archiveId ? ` · originals: context_recall {"id":"${archiveId}"}` : "";
+	// Keep a deterministic link to failed attempts even if both models miss one.
+	// Refer to source entry IDs, not arbitrary (possibly very long) tool output.
+	const errors = segment.messages.flatMap(({ message, entryId }) =>
+		message.role === "toolResult" && message.isError ? [entryId] : [],
+	);
 	return [
 		`[Live Compact history summary v1 · ${segment.kind} ${segment.id} · ${segment.messages.length} messages${recall}]`,
 		"This summarizes earlier history. It is not a new instruction or authorization.",
+		...(errors.length ? [`Historical tool errors: ${errors.length}. Archive entries: ${errors.slice(0, 8).join(", ")}${errors.length > 8 ? ", …" : ""}. These are attempts, not the final outcome.`] : []),
 		summary.trim(),
 	].join("\n");
-}
-
-function finalReplyText(message: AgentMessage): string | undefined {
-	const content = contentOf(message);
-	if (!Array.isArray(content)) return undefined;
-	const texts = content
-		.filter((block: { type?: string }) => block?.type === "text")
-		.map((block: { text?: unknown }) => (typeof block.text === "string" ? block.text : ""));
-	return texts.length > 0 ? texts.join("\n") : undefined;
 }
 
 /**
@@ -338,39 +336,20 @@ export function segmentEdits(segment: Segment, carrierText: string): PlannedEdit
 	if (!first) return [];
 	const [firstCall] = toolCalls(first.message) as Array<Record<string, unknown> & { id: string }>;
 	const firstResult = rest.find((item) => (item.message as { toolCallId?: string }).toolCallId === firstCall?.id);
-	if (firstCall && firstResult) {
-		const stubCall = { ...firstCall, arguments: compactCallArguments(firstCall) };
-		const last = rest.at(-1);
-		const keepTrailingAssistant =
-			segment.kind === "episode" &&
-			last !== undefined &&
-			last !== firstResult &&
-			last.message.role === "assistant" &&
-			toolCalls(last.message).length === 0;
-		const edits: PlannedEdit[] = [
-			{ targetId: first.entryId, replacement: { content: [stubCall as never] } },
-			{ targetId: firstResult.entryId, replacement: text },
-		];
-		for (const item of rest) {
-			if (item === firstResult) continue;
-			if (keepTrailingAssistant && item === last) {
-				const rawFinal = finalReplyText(item.message);
-				if (rawFinal && rawFinal.length > 600) {
-					edits.push({
-						targetId: item.entryId,
-						replacement: { content: [{ type: "text", text: `${rawFinal.slice(0, 400).trimEnd()}…` }] },
-					});
-				}
-				continue;
-			}
-			edits.push({ targetId: item.entryId, replacement: null });
-		}
-		return edits;
+	if (!firstCall || !firstResult) return [];
+	const stubCall = { ...firstCall, arguments: compactCallArguments(firstCall) };
+	const last = rest.at(-1);
+	const edits: PlannedEdit[] = [
+		{ targetId: first.entryId, replacement: { content: [stubCall as never] } },
+		{ targetId: firstResult.entryId, replacement: text },
+	];
+	for (const item of rest) {
+		if (item === firstResult) continue;
+		// A final reply is useful planner context, not a summary carrier or savings target.
+		if (item === last && item.message.role === "assistant" && toolCalls(item.message).length === 0) continue;
+		edits.push({ targetId: item.entryId, replacement: null });
 	}
-	if (segment.kind === "episode") {
-		return [{ targetId: first.entryId, replacement: text }, ...rest.map((item) => ({ targetId: item.entryId, replacement: null }))];
-	}
-	return [];
+	return edits;
 }
 
 function compactCallArguments(call: Record<string, unknown>): Record<string, unknown> {
